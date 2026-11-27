@@ -2455,3 +2455,9 @@ function get_matrix_element(H_BdG::Hermitian, j_prime::Vector{Int}, j::Vector{In
         return 0.0 + 0.0im
     end
 end
+
+# Exact (Wick) mean-field optimisation of Gaussian states and the map of its optimum to the
+# parameters η of a mean-field family (parent Hamiltonian); see ExactGaussianOptimization.jl
+# and GaussianParentMap.jl
+include("ExactGaussianOptimization.jl")
+include("GaussianParentMap.jl")
