@@ -1809,6 +1809,31 @@ Degenerate spectra are handled robustly by splitting the modes into two groups:
 This guarantees the canonical (anti)commutation relations by construction, so the resulting `M` is always a
 valid Bogoliubov transformation and is well-conditioned for the subsequent Bloch-Messiah decomposition.
 """
+# LAPACK's divide-and-conquer SVD (gesdd, Julia's default) is unreliable on matrices whose
+# singular values are all equal, such as [X C(X)] in bogoliubov (nearly unitary, σ = 1): it
+# now and then fails to converge (LAPACKException(1)), and for some inputs it returns
+# singular vectors that are not orthogonal, without an error (12×12 mean field, 2026-10-24:
+# ‖U'U − 1‖ = 1). The input decides, the number of BLAS threads only changes which inputs
+# do it. QR iteration (gesvd) is correct on those inputs. So: gesdd, and if it throws or its
+# U or V is not orthogonal, gesvd, whose result is checked as well. Where gesdd is correct
+# the result is the same as before.
+function _svd_robust(A)
+    orthonormal(F) = norm(F.U' * F.U - I, Inf) < residual_tol(F.U) &&
+                     norm(F.V' * F.V - I, Inf) < residual_tol(F.V)
+    F = try
+        svd(A)
+    catch err
+        err isa LinearAlgebra.LAPACKException || rethrow()
+        @warn "svd: gesdd did not converge (LAPACKException($(err.info))), using QR iteration"
+        nothing
+    end
+    F !== nothing && orthonormal(F) && return F
+    F === nothing || @warn "svd: gesdd returned non-orthogonal singular vectors, using QR iteration"
+    F = svd(A; alg = LinearAlgebra.QRIteration())
+    orthonormal(F) || error("svd: neither gesdd nor gesvd gave orthogonal singular vectors")
+    return F
+end
+
 function bogoliubov(H::Hermitian; tol=nothing)
     N = div(size(H, 1), 2)
 
@@ -1833,7 +1858,7 @@ function bogoliubov(H::Hermitian; tol=nothing)
     # from exact zero modes and robustly repairs near-degenerate ±E pairs that the eigensolver mixed.
     X = M0[:, pos_idx]
     if !isempty(pos_idx)
-        F = svd(hcat(X, _ph_conj(X)))
+        F = _svd_robust(hcat(X, _ph_conj(X)))
         X = (F.U * F.V')[:, 1:length(pos_idx)]
     end
 
@@ -1848,7 +1873,7 @@ function bogoliubov(H::Hermitian; tol=nothing)
             # half stay empty (particle modes), the upper half are occupied (their hole conjugates) — so the
             # Bogoliubov vacuum is the definite-N, particle-hole-symmetric half-filled ground state.
             Z = M0[:, zero_idx]
-            u_basis = svd(Z[1:N, :]).U[:, 1:n_zero_pairs] # orthonormal particle orbitals
+            u_basis = _svd_robust(Z[1:N, :]).U[:, 1:n_zero_pairs] # orthonormal particle orbitals
             particles = vcat(u_basis, zeros(eltype(u_basis), N, n_zero_pairs))
             m = n_zero_pairs ÷ 2
             X = hcat(X, particles[:, 1:m], _ph_conj(particles[:, m+1:end]))
@@ -2255,7 +2280,7 @@ function bloch_messiah_decomposition(M::AbstractMatrix)
         Vblk = Vbar[row_support, occ]
         @assert norm(Vblk' * Vblk - I, Inf) < residual_tol(Vblk) "Occupied Slater block is not unitary."
 
-        Fo = svd(Vblk) # Vblk = Fo.U * Diagonal(Fo.S) * Fo.V'
+        Fo = _svd_robust(Vblk) # Vblk = Fo.U * Diagonal(Fo.S) * Fo.V'
         D[:, row_support] = D[:, row_support] * conj(Fo.U) # rotate Vbar rows by Fo.U'
         C[occ, :] = Fo.V' * C[occ, :]                      # rotate Vbar columns by Fo.V
         Ubar = D' * U * C'
