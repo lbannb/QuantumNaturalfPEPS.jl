@@ -2,6 +2,10 @@ using Test
 using LinearAlgebra
 using QuantumNaturalfPEPS
 
+#= 
+    This test file tests if the Gaussian state obeys all mahematical identities used during the construction.
+=#
+
 @testset "Gaussian States" begin
 
     @testset "Gaussian states (real MF parameters)" begin

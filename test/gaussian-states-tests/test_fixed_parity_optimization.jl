@@ -4,6 +4,10 @@ using LinearAlgebra
 using Random
 using Test
 
+#= 
+    This test file checks if the fixed parity optimization of the fermionic Gaussian state works correctly.
+=#
+
 Random.seed!(1234)
 
 L = 3

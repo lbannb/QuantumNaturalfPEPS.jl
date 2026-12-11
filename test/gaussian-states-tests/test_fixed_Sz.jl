@@ -2,6 +2,10 @@ using Test
 using LinearAlgebra
 using QuantumNaturalfPEPS
 
+#= 
+    This test file checks if the fixed Sz optimization of the fermionic Gaussian state works correctly.
+=#
+
 @testset "Fixed Sz sector" begin
     @testset "Parton indexing" begin
         Lx, Ly = 2,2

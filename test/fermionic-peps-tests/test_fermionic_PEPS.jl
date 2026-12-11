@@ -5,6 +5,10 @@ using QuantumNaturalGradient
 using LinearAlgebra
 using Random
 
+#= 
+    This test file checks if the PEPS functions during the optimization work also for a PEPS with siteinds("Fermion", Lx, Ly). 
+=#
+
 @testset "Fermionic PEPS functionalities" begin
 
     #=

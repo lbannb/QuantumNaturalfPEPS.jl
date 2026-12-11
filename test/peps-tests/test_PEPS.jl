@@ -2,6 +2,11 @@ using Test
 using ITensors, ITensorMPS
 using QuantumNaturalfPEPS
 
+#= 
+    This test file tests the PEPS helper functions such as writing and reading the tensors.
+    This also tests the site ordering convention.
+=#
+
 @testset "PEPS structure and helper functions" begin
 
     @testset "PEPS ordering is column-major" begin

@@ -3,6 +3,12 @@ using ITensors
 using QuantumNaturalGradient
 using QuantumNaturalfPEPS
 
+#= 
+    This test file checks if the frozen optimization of the fermionic Gaussian state works correctly.
+    It tests if the gradient matrix only contains the parameters that are not frozen.
+
+=#
+
 @testset "Frozen PEPS/trial-state optimization" begin
     Lx = Ly = 2
     N = Lx * Ly
@@ -33,7 +39,7 @@ using QuantumNaturalfPEPS
         trial_state,
         fix_trial_state=true,
     )
-    fixed_trial_batch = fixed_trial(peps_parameters, 2)
+    fixed_trial_batch = fixed_trial(peps_parameters, 2) # (θ, n_samples)
     @test size(fixed_trial_batch[:Oks]) == (2, length(peps_parameters))
 
     fixed_peps = QuantumNaturalfPEPS.generate_Oks_and_Eks(

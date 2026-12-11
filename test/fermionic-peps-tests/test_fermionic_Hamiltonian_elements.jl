@@ -4,6 +4,15 @@ using Random
 using Test
 using ITensors, ITensorMPS
 
+#=
+    This test file checks the matrix elements <s|H|s'> of a fermionic Hamiltonian stored in a TensorOperatorSum.
+    For sites with the tag "Fermion", TensorOperatorSum (QuantumNaturalGradient.jl, insert_JW_string)
+    inserts Jordan-Wigner F strings between the outermost fermionic operators of each term.
+    This keeps the PEPS bosonic: the fermionic signs sit in the Hamiltonian, so sampling is unchanged.
+    The test compares the full 2^N x 2^N matrix of a spinless BdG Hamiltonian (hopping, pairing,
+    chemical potential) on a 2x2 lattice with one built by hand with explicit fermionic signs.
+=#
+
 @testset "Fermionic Hamiltonian matrix elements" begin
     # Define the Lattice
     L = 2

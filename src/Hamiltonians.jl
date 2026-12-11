@@ -462,37 +462,63 @@ function hamiltonian_CSL(hilbert, J1, J2, lambda; kwargs...)
     return tn_sum
 end
 
-function hamiltonian_hubbard(t, U, Lx, Ly)
+
+# ------------------------------------ Fermionic Hamiltonians ------------------------------------ #
+
+"""
+    hamiltonian_hubbard(t, U, Lx, Ly; spinless=false)
+
+    Create a Hubbard Hamiltonian on a 2D lattice with hopping parameter `t` and interaction strength `U`:
+
+    If `spinless=true`:
+    ```math
+    H = -t ∑_{<i,j>,σ} (c†_{i,σ} c_{j,σ} + h.c.) + U ∑_<i,j> (n_{i,↑}-1/2)(n_{j,↓}-1/2)
+    ```
+
+    If `spinless=false`:
+    ```math
+    H = -t ∑_{<i,j>} (c†_i c_j + h.c.) + U ∑_<i,j> (n_i-1/2)(n_j-1/2)
+    ```
+
+    where `c†_{i,σ}` and `c_{i,σ}` are the fermionic creation and annihilation operators at site `i` with spin `σ`, and `n_{i,σ}` is the number operator.
+
+"""
+function hamiltonian_hubbard(t, U, Lx, Ly; spinless=false)
     ham_hubbard = ITensors.OpSum()
 
-    for i in 1:Lx, j in 1:Ly
-        if j < Ly
-            if t != 0
-                ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i, j+1))
-                ham_hubbard .+= (-t, "Cdag", (i, j+1), "C", (i, j))
+    if !spinless
+        for i in 1:Lx, j in 1:Ly
+            if j < Ly
+                if t != 0
+                    ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i, j+1))
+                    ham_hubbard .+= (-t, "Cdag", (i, j+1), "C", (i, j))
+                end
+                # V (n_i - 1/2)(n_j - 1/2), constant dropped
+                ham_hubbard .+= ( U, "N", (i, j), "N", (i, j+1))
+                ham_hubbard .+= (-U/2, "N", (i, j))
+                ham_hubbard .+= (-U/2, "N", (i, j+1))
             end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i, j+1))
-            ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i, j+1))
-        end
 
-        if i < Lx
-            if t != 0
-                ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i+1, j))
-                ham_hubbard .+= (-t, "Cdag", (i+1, j), "C", (i, j))
+            if i < Lx
+                if t != 0
+                    ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i+1, j))
+                    ham_hubbard .+= (-t, "Cdag", (i+1, j), "C", (i, j))
+                end
+                # V (n_i - 1/2)(n_j - 1/2), constant dropped
+                ham_hubbard .+= ( U, "N", (i, j), "N", (i+1, j))
+                ham_hubbard .+= (-U/2, "N", (i, j))
+                ham_hubbard .+= (-U/2, "N", (i+1, j))
             end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i+1, j))
-            ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i+1, j))
-        end
 
+        end
+    else
+        @error "Spinful Hubbard model is not implemented yet."
     end
     
     return ham_hubbard
 end
 
+# TODO: merge with function above by using an optional phase keyword
 function hamiltonian_hubbard_pi_flux_hopping(t, U, Lx, Ly)
     ham_hubbard = ITensors.OpSum()
 

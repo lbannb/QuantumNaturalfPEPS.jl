@@ -5,6 +5,14 @@ using ITensors, ITensorMPS
 using LinearAlgebra
 using Random
 
+#= 
+    This test file tests the sampling for the 3 cases:
+        1. |Ψ> = |Id> ⊗ |Slater>
+        2. |Ψ> = |PEPS> ⊗ |Id>
+        3. |Ψ> = |PEPS> ⊗ |Slater>
+    and compares against the exact probabilities.
+=#
+
 Random.seed!(1234)
 
 #= 
