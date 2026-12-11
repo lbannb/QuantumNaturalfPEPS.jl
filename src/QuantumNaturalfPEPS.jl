@@ -58,6 +58,11 @@ export AbstractGutzwillerProjectedState, FixedGutzwillerProjectedState
 export ParameterizedGutzwillerProjectedState, gutzwiller_project
 export gutzwiller_amplitude, gutzwiller_weight, gutzwiller_log_gradient
 export projected_conditional_probabilities
+export GaussianEnergyHamiltonian, quadratic_gaussian_hamiltonian, hubbard_pi_flux_gaussian_hamiltonian
+export exact_gaussian_energy, hfb_matrix, riemannian_gradient, check_gaussian_state
+export random_gaussian_covariance, optimize_gaussian_state, rounding_floor_test
+export hfb_parent_hamiltonian, flatband_parent_hamiltonian, bdg_from_hfb_matrix, nn_decomposition
+export parent_parameters, ParentNotRepresentable
 
 
 end
