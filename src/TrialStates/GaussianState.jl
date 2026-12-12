@@ -2389,23 +2389,41 @@ mean-field ground state of a family of quadratic Hamiltonians whose parameters a
 - `Lx`, `Ly`: the lattice size.
 
 # Keyword arguments
-- `gradtol=1e-8`: the tolerance of the optimization, passed to `optimize_gaussian_state`. It also sets the tolerance
-  of the final check: the covariance matrix of the ground state of the mean-field Hamiltonian has to agree with the
-  optimal one to `100 * gradtol` in every entry, otherwise an `ArgumentError` is thrown.
+- `parity_sector_when_degenerate=0`: the parity sector (0 = even, 1 = odd) of the returned state if both sectors
+  have the same optimal energy (to `gradtol`). This happens when the mean-field Hamiltonian has zero modes, and also
+  when a symmetry makes the two sectors equal (particle-hole symmetry on a lattice with an odd number of sites).
+  Otherwise it has no effect, and the sector of lower energy is returned.
+- `nstarts=5`: the number of random starting states per parity sector. The optimization can end in a local minimum, so the best result of several starts is kept.
+- `gradtol=1e-8`: the tolerance of the optimization, passed to `optimize_gaussian_state`. It also sets the tolerances
+  of the final check (see below).
 - All other keyword arguments are passed to `optimize_gaussian_state`.
 
 # Returns
 - `GaussianState`: the optimal state. Its field `Γ` is the optimal covariance matrix. Its mean-field family has one
   on-site term per site and one hopping and one pairing per bond on which `H` acts (`build_H_BdG_from_bonds`).
   Its parameters `η` are those of the optimal state.
+
+# Final check
+The returned state is the ground state of the mean-field Hamiltonian in the chosen parity sector. It is compared
+with the optimal state, and an `ArgumentError` is thrown if they do not agree:
+- If the two sectors have different energies, the covariance matrices have to agree to `sqrt(gradtol)` in every entry.
+- If they have the same energy (degenerate), the optimal state need not be unique: with zero modes, filling one
+  costs nothing. So the covariance matrices need not agree. Then the energies have to agree to `gradtol` (relative to the energy
+  if it is larger than 1). The returned state is the one that `GaussianState` builds in this sector.
 """
 function get_optimal_gaussian_state(
     H::Union{ITensors.OpSum, Hermitian},
     Lx::Int,
     Ly::Int;
+    parity_sector_when_degenerate::Int=0,
+    nstarts::Int=5,
     gradtol::Real=1e-8,
     optimizer_kwargs...,
 )
+    parity_sector_when_degenerate in (0, 1) || throw(ArgumentError(
+        "parity_sector_when_degenerate must be 0 (even) or 1 (odd), got $parity_sector_when_degenerate",
+    ))
+    nstarts >= 1 || throw(ArgumentError("nstarts must be at least 1, got $nstarts"))
     N = Lx * Ly
 
     # 1. the quadratic part of H and the mean-field channels of its interaction
@@ -2415,16 +2433,23 @@ function get_optimal_gaussian_state(
     cost_function = build_cost_function(H_mf, channels)
     mean_field_hamiltonian = build_mean_field_hamiltonian(H_mf, channels)
 
-    # 3. the best state of every parity sector; the sector of lowest energy is kept
-    Γ_opt, E_opt, parity_opt = nothing, Inf, nothing
-    for parity in [0,1] # 0 = even, 1 = odd sector
+    # 3. the best state of every parity sector over several random starts (index 1 = even, 2 = odd sector)
+    Γ_sector = Vector{Matrix{Float64}}(undef, 2)
+    E_sector = [Inf, Inf]
+    for parity in [0,1], _ in 1:nstarts # 0 = even, 1 = odd sector
         Γ0 = random_gaussian_covariance_matrix(N; parity)
         Γ = optimize_gaussian_state(cost_function, mean_field_hamiltonian, Γ0; gradtol, optimizer_kwargs...)
         E = cost_function(Γ)
-        if E < E_opt
-            Γ_opt, E_opt, parity_opt = Γ, E, parity
+        if E < E_sector[parity+1]
+            Γ_sector[parity+1], E_sector[parity+1] = Γ, E
         end
     end
+
+    # The sector of lowest energy is kept. If both sectors have the same energy, the keyword decides. This happens
+    # with zero modes (filling one costs nothing but changes the parity) and by particle-hole symmetry.
+    degenerate = abs(E_sector[1] - E_sector[2]) <= gradtol * max(1, abs(E_sector[1]))
+    parity_opt = degenerate ? parity_sector_when_degenerate : argmin(E_sector) - 1
+    Γ_opt, E_opt = Γ_sector[parity_opt+1], E_sector[parity_opt+1]
 
     # 4. the mean-field family on the sites and bonds of H, and its parameters at the optimum
     bonds = mean_field_bonds(H_mf, channels)
@@ -2434,9 +2459,17 @@ function get_optimal_gaussian_state(
     # test if the ground state of the mean field Hamiltonian has also Γ_opt as its covariance matrix.
     # The optimization stops at a derivative below gradtol, so the two matrices agree only to a multiple of gradtol.
     Γ_ground_state = first(get_Γ_from_H_BdG(H_BdG_func(η, N), parity_opt))
-    maximum(abs, Γ_ground_state - Γ_opt) <= sqrt(gradtol) || throw(ArgumentError(
-        "The optimal covariance matrix is not the ground state of the mean-field Hamiltonian. Something went wrong during the optimization.",
-    ))
+    if degenerate
+        # the optimal state is not unique, so only the energies can be compared.
+        # An error of sqrt(gradtol) in the covariance matrix is an error of gradtol in the energy.
+        abs(cost_function(Γ_ground_state) - E_opt) <= gradtol * max(1, abs(E_opt)) || throw(ArgumentError(
+            "Both parity sectors have the same optimal energy, but the ground state of the mean-field Hamiltonian does not have this energy. Something went wrong during the optimization.",
+        ))
+    else
+        maximum(abs, Γ_ground_state - Γ_opt) <= sqrt(gradtol) || throw(ArgumentError(
+            "The optimal covariance matrix is not the ground state of the mean-field Hamiltonian. Something went wrong during the optimization.",
+        ))
+    end
 
     # 5. Build the Gaussian state
     GS = GaussianState(H_BdG_func, N; η, parity_sector=parity_opt)
