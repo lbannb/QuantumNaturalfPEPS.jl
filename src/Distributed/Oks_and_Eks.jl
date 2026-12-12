@@ -14,8 +14,7 @@ end
 function generate_Oks_and_Eks(peps::AbstractPEPS, ham_op::TensorOperatorSum;
                               trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])),
                               threaded=false, multiproc=false, shared_array=true, async_double_layers=false, verbose=false,
-                              fix_trial_state=false, fix_peps=false, lookahead_depth=0, kwargs...)
-    _validate_direct_lookahead(trial_state, lookahead_depth)
+                              fix_trial_state=false, fix_peps=false, kwargs...)
     fix_peps && fix_trial_state && throw(ArgumentError(
         "fix_peps=true and fix_trial_state=true leaves nothing to optimize",
     ))
@@ -44,14 +43,14 @@ function generate_Oks_and_Eks(peps::AbstractPEPS, ham_op::TensorOperatorSum;
     
     if multiproc
         if shared_array
-            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc_sharedarrays(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, lookahead_depth, kwargs...)
+            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc_sharedarrays(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, kwargs...)
         else
-            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, lookahead_depth, kwargs...)
+            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, kwargs...)
         end
     elseif threaded
-        Oks_and_Eks_func = generate_Oks_and_Eks_threaded(peps, ham_op; trial_state=trial_state, double_layer_update, lookahead_depth, kwargs...)
+        Oks_and_Eks_func = generate_Oks_and_Eks_threaded(peps, ham_op; trial_state=trial_state, double_layer_update, kwargs...)
     else
-        Oks_and_Eks_func = generate_Oks_and_Eks_singlethread(peps, ham_op; trial_state=trial_state, double_layer_update, lookahead_depth, kwargs...)
+        Oks_and_Eks_func = generate_Oks_and_Eks_singlethread(peps, ham_op; trial_state=trial_state, double_layer_update, kwargs...)
     end
 
     if async_double_layers

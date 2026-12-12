@@ -293,18 +293,15 @@ function ProjectedGaussianSchurCache(
 end
 
 """
-    projected_conditional_probabilities(cache; lookahead_depth=0)
+    projected_conditional_probabilities(cache)
 
-Return the two parent-Slater proposal weights for the next physical spin.
-Depth 0 uses the original one-site marginal. Depths 1 and 2 additionally sum
-over physical spin assignments on the next one or two sites in sampling order,
-discarding assignments that cannot reach `target_Nup`. This projects only the
-small lookahead window, not all remaining sites. The weights are not normalized;
-the sampler combines them with the PEPS weights and records the resulting
-normalized proposal in `logpc`. The final target amplitude is unchanged.
+Return the two parent-Slater proposal weights for the next physical spin, from
+its one-site marginal. With a fixed `target_Nup`, a spin that cannot reach that
+sector gets zero weight. The weights are not normalized; the sampler combines
+them with the PEPS weights and records the resulting normalized proposal in
+`logpc`.
 """
-function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache; lookahead_depth=0)
-    _validate_lookahead_depth(lookahead_depth)
+function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache)
     isempty(cache.remaining_sites) && throw(ArgumentError("all sites have already been measured"))
     correlation = cache.correlation_matrix
     up_density = real(correlation[1, 1])
@@ -333,54 +330,6 @@ function projected_conditional_probabilities(cache::ProjectedGaussianSchurCache;
             end
         end
     end
-    if lookahead_depth > 0 && length(cache.remaining_sites) > 1
-        return _projected_window_probabilities(cache, lookahead_depth, probabilities)
-    end
-    return probabilities
-end
-
-function _validate_lookahead_depth(depth)
-    depth isa Integer && depth in 0:2 || throw(ArgumentError(
-        "lookahead_depth must be 0, 1, or 2, got $depth",
-    ))
-    return depth
-end
-
-function _projected_window_probabilities(cache, depth, one_site_probabilities)
-    window = min(depth + 1, length(cache.remaining_sites))
-    modes = 2window
-    # Gaussian occupation marginals only need this principal submatrix.
-    # Never copy/condition the full remaining correlation matrix for lookahead.
-    correlation = @view cache.correlation_matrix[1:modes, 1:modes]
-    measurement = Matrix{ComplexF64}(undef, modes, modes)
-    probabilities = zeros(Float64, 2)
-    sites_after = length(cache.remaining_sites) - window
-    for code in 0:(1 << window)-1
-        spin = code & 1
-        iszero(one_site_probabilities[spin + 1]) && continue
-        up_after = cache.measured_up + window - count_ones(code)
-        if !isnothing(cache.target_Nup) &&
-           (up_after > cache.target_Nup || up_after + sites_after < cache.target_Nup)
-            continue
-        end
-        copyto!(measurement, correlation)
-        for site in 1:window
-            local_spin = (code >> (site - 1)) & 1
-            # One occupied and one empty orbital per physical site.
-            empty_mode = 2site - local_spin
-            measurement[empty_mode, empty_mode] -= 1
-        end
-        # P(n_A) = (-1)^number_empty det(C_A - diag(1 - n_A)).
-        probability = (isodd(window) ? -1 : 1) * real(det(Hermitian(measurement)))
-        tolerance = _PROJECTED_SCHUR_PROBABILITY_TOLERANCE
-        (-tolerance <= probability <= 1 + tolerance) || throw(DomainError(
-            probability, "invalid Gaussian lookahead occupation probability",
-        ))
-        probabilities[spin + 1] += clamp(probability, 0.0, 1.0)
-    end
-    sum(probabilities) > 0 || throw(ArgumentError(
-        "no positive-probability completion of the projected lookahead window",
-    ))
     return probabilities
 end
 

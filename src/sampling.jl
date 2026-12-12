@@ -116,7 +116,6 @@ function sample_ρr(
     c;
     trial_state::AbstractTrialState=IdentityState(size(ρ_r, 1)),
     trial_sampling_cache=nothing,
-    lookahead_depth=0,
 )
     # prepare prob vector for PEPS
     k = size(ρ_r, 1) 
@@ -146,7 +145,7 @@ function sample_ρr(
                 "projected Gaussian Schur cache expects site " *
                 "$(first(trial_sampling_cache.remaining_sites)), got $current_site_key",
             ))
-        p_trial .= projected_conditional_probabilities(trial_sampling_cache; lookahead_depth)
+        p_trial .= projected_conditional_probabilities(trial_sampling_cache)
     elseif trial_sampling_cache isa GaussianSchurSamplingCache
         k == 2 || throw(DimensionMismatch(
             "Gaussian occupation sampling requires local dimension 2, got $k",
@@ -189,19 +188,6 @@ _direct_sampling_cache(state::AbstractGutzwillerProjectedState, order) =
 _direct_sampling_cache(state::FrozenTrialState, order) =
     _direct_sampling_cache(state.state, order)
 
-_supports_projected_lookahead(::AbstractTrialState) = false
-_supports_projected_lookahead(::AbstractGutzwillerProjectedState) = true
-_supports_projected_lookahead(state::FrozenTrialState) = _supports_projected_lookahead(state.state)
-
-function _validate_direct_lookahead(trial_state, depth)
-    _validate_lookahead_depth(depth)
-    depth == 0 || _supports_projected_lookahead(trial_state) || throw(ArgumentError(
-        "lookahead_depth > 0 requires a Gutzwiller-projected trial state " *
-        "(optionally wrapped in FrozenTrialState)",
-    ))
-    return depth
-end
-
 function sample_p(probs::Vector{T}; normalize=true) where T<:Real
     if normalize
         probs ./= sum(probs)
@@ -222,8 +208,7 @@ end
     The sample has column-major ordering: S = [s1 s3; s2 s4] 
     vec(S) = [s1, s2, s3, s4] where s1 is the occupation of site (1,1), s2 of site (2,1), s3 of site (1,2) and s4 of site (2,2)
 =#
-function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix", timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1,1])), lookahead_depth=0)
-    _validate_direct_lookahead(trial_state, lookahead_depth)
+function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix", timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1,1])))
     S = Array{Int64}(undef, size(peps)) # uses row major ordering
     
     env_top = Array{Environment}(undef, size(peps, 1)-1)
@@ -259,7 +244,6 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
                 j;
                 trial_state,
                 trial_sampling_cache,
-                lookahead_depth,
             )
             logpc += log(pc)
             

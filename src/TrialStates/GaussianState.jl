@@ -175,110 +175,23 @@ mutable struct GaussianState <: AbstractTrialState
     end
 end
 
+"""
+    GaussianState(H_BdG_func, Lx, Ly; kwargs...)
+
+Gaussian state on an `Lx × Ly` lattice for a builder with the signature `H_BdG_func(η, Lx, Ly)`,
+such as `build_general_H_BdG_2D_NN`. Use it for non-square lattices, where the `(η, N)` method of
+the builder cannot know `Lx` and `Ly`.
+
+The builder is wrapped as `(η, N) -> H_BdG_func(η, Lx, Ly)` and passed with `N = Lx * Ly` to
+`GaussianState(H_BdG_func, N; kwargs...)`; all keyword arguments (`η`, `parity_sector`, ...) are passed on.
+This assumes one mode per site, i.e. `n_flavours = 1`.
+"""
+GaussianState(H_BdG_func::Function, Lx::Int, Ly::Int; kwargs...) =
+    GaussianState((η, _) -> H_BdG_func(η, Lx, Ly), Lx * Ly; kwargs...)
+
 getParity(GS::GaussianState) = Int(sign(real(pfaffian(2 * GS.Γ)))) == 1 ? 0 : 1
 getParity(Γ::AbstractMatrix) = Int(sign(real(pfaffian(2 * Γ)))) == 1 ? 0 : 1
 Parameters(GS::GaussianState) = GS.η
-
-function _auxiliary_chemical_potential(
-    Haux::Hermitian,
-    particle_number::Integer,
-    gap_tolerance::Real,
-)
-    number_of_modes = size(Haux, 1)
-    energies = eigvals(Haux)
-    energy_scale = max(maximum(abs, energies), one(eltype(energies)))
-    if particle_number == 0
-        return first(energies) - energy_scale
-    elseif particle_number == number_of_modes
-        return last(energies) + energy_scale
-    end
-
-    fermi_gap = energies[particle_number + 1] - energies[particle_number]
-    fermi_gap > gap_tolerance || throw(ArgumentError(
-        "the requested particle number $particle_number is not closed shell: " *
-        "the Fermi gap is $fermi_gap, which does not exceed " *
-        "gap_tolerance=$gap_tolerance",
-    ))
-    return (energies[particle_number] + energies[particle_number + 1]) / 2
-end
-
-function _triangular_aux_bdg_function(
-    Lx::Integer,
-    Ly::Integer,
-    bonds,
-    hopping_phases::AbstractArray,
-    chemical_potential::Real,
-    number_of_parameters::Integer,
-    expand_parameters::Function=identity;
-    hopping_parameterization::Symbol=:fixed_phase,
-)
-    number_of_sites = Lx * Ly
-    number_of_modes = 2number_of_sites
-    hopping_parameterization in (:fixed_phase, :cartesian) || throw(ArgumentError(
-        "hopping_parameterization must be :fixed_phase or :cartesian, " *
-        "got $hopping_parameterization",
-    ))
-    number_of_expanded_parameters =
-        hopping_parameterization === :fixed_phase ? 6number_of_sites : 9number_of_sites
-    return function (parameters, requested_number_of_modes)
-        requested_number_of_modes == number_of_modes || throw(DimensionMismatch(
-            "the triangular auxiliary state contains $number_of_modes modes, " *
-            "got N=$requested_number_of_modes",
-        ))
-        length(parameters) == number_of_parameters || throw(DimensionMismatch(
-            "the triangular auxiliary state requires $number_of_parameters " *
-            "parameters, got $(length(parameters))",
-        ))
-        full_parameters = expand_parameters(parameters)
-        length(full_parameters) == number_of_expanded_parameters || throw(DimensionMismatch(
-            "the expanded triangular auxiliary parameters must have length " *
-            "$number_of_expanded_parameters, got $(length(full_parameters))",
-        ))
-
-        H_buffer = zeros(ComplexF64, number_of_modes, number_of_modes)
-        for bond in bonds
-            x, y = bond.source
-            x2, y2 = bond.target
-            site = (y - 1) * Lx + x
-            hopping_index = 3(site - 1) + bond.direction
-            t = if hopping_parameterization === :fixed_phase
-                full_parameters[hopping_index] *
-                    hopping_phases[x, y, bond.direction]
-            else
-                full_parameters[hopping_index] +
-                    im * full_parameters[3number_of_sites + hopping_index]
-            end
-            for spin in 1:2
-                i = _spinful_aux_index(x, y, spin, Lx)
-                j = _spinful_aux_index(x2, y2, spin, Lx)
-                H_buffer[i, j] = H_buffer[i, j] + t
-                H_buffer[j, i] = H_buffer[j, i] + conj(t)
-            end
-        end
-
-        field_offset = hopping_parameterization === :fixed_phase ?
-            3number_of_sites : 6number_of_sites
-        for y in 1:Ly, x in 1:Lx
-            site = (y - 1) * Lx + x
-            Mx = full_parameters[field_offset + 3(site - 1) + 1]
-            My = full_parameters[field_offset + 3(site - 1) + 2]
-            Mz = full_parameters[field_offset + 3(site - 1) + 3]
-            up = _spinful_aux_index(x, y, 1, Lx)
-            down = _spinful_aux_index(x, y, 2, Lx)
-            H_buffer[up, up] = H_buffer[up, up] + Mz / 2
-            H_buffer[down, down] = H_buffer[down, down] - Mz / 2
-            H_buffer[up, down] = H_buffer[up, down] + (Mx - im * My) / 2
-            H_buffer[down, up] = H_buffer[down, up] + (Mx + im * My) / 2
-        end
-
-        particle_block = copy(H_buffer) - chemical_potential * I
-        zero_block = zeros(ComplexF64, number_of_modes, number_of_modes)
-        return Hermitian([
-            particle_block zero_block
-            zero_block -transpose(particle_block)
-        ])
-    end
-end
 
 # Gaussian (Bloch-Messiah/Pfaffian) amplitudes ⟨s|ψ⟩ are complex in general, so a joint PEPS×Gaussian wavefunction is complex even when the PEPS is real.
 Base.eltype(::GaussianState) = ComplexF64
@@ -2456,8 +2369,608 @@ function get_matrix_element(H_BdG::Hermitian, j_prime::Vector{Int}, j::Vector{In
     end
 end
 
-# Exact (Wick) mean-field optimisation of Gaussian states and the map of its optimum to the
-# parameters η of a mean-field family (parent Hamiltonian); see ExactGaussianOptimization.jl
-# and GaussianParentMap.jl
-include("ExactGaussianOptimization.jl")
-include("GaussianParentMap.jl")
+# ------------------------------------------------------------------------------------------------ #
+#                               Optimization of only fermionic Gaussian states                     #
+# ------------------------------------------------------------------------------------------------ #
+
+"""
+    get_optimal_gaussian_state(H::Union{ITensors.OpSum, Hermitian}, Lx, Ly; kwargs...) -> GaussianState
+
+Returns the fermionic Gaussian state of lowest energy for the Hamiltonian `H` on an `Lx × Ly` lattice.
+
+The energy of a Gaussian state is known in closed form (Wick's theorem), so nothing is sampled.
+`H` can be quadratic or contain an interaction. For a quadratic `H` the result is its ground state.
+For an interacting `H` the result is the best Gaussian approximation to its ground state, which is the
+mean-field ground state of a family of quadratic Hamiltonians whose parameters are determined by the optimal covariance matrix.
+
+# Arguments
+- `H`: the Hamiltonian, as an `ITensors.OpSum` with the sites `(i, j)`, or as the qp-ordered BdG matrix
+  `H_BdG = [T D; D† -Tᵀ]` of a quadratic Hamiltonian.
+- `Lx`, `Ly`: the lattice size.
+
+# Keyword arguments
+- `gradtol=1e-8`: the tolerance of the optimization, passed to `optimize_gaussian_state`. It also sets the tolerance
+  of the final check: the covariance matrix of the ground state of the mean-field Hamiltonian has to agree with the
+  optimal one to `100 * gradtol` in every entry, otherwise an `ArgumentError` is thrown.
+- All other keyword arguments are passed to `optimize_gaussian_state`.
+
+# Returns
+- `GaussianState`: the optimal state. Its field `Γ` is the optimal covariance matrix. Its mean-field family has one
+  on-site term per site and one hopping and one pairing per bond on which `H` acts (`build_H_BdG_from_bonds`).
+  Its parameters `η` are those of the optimal state.
+"""
+function get_optimal_gaussian_state(
+    H::Union{ITensors.OpSum, Hermitian},
+    Lx::Int,
+    Ly::Int;
+    gradtol::Real=1e-8,
+    optimizer_kwargs...,
+)
+    N = Lx * Ly
+
+    # 1. the quadratic part of H and the mean-field channels of its interaction
+    H_mf, channels = decouple_Hamiltonian_into_mf_channels(H, Lx, Ly)
+
+    # 2. the energy of a Gaussian state and its mean-field Hamiltonian as functions of its covariance matrix
+    cost_function = build_cost_function(H_mf, channels)
+    mean_field_hamiltonian = build_mean_field_hamiltonian(H_mf, channels)
+
+    # 3. the best state of every parity sector; the sector of lowest energy is kept
+    Γ_opt, E_opt, parity_opt = nothing, Inf, nothing
+    for parity in [0,1] # 0 = even, 1 = odd sector
+        Γ0 = random_gaussian_covariance_matrix(N; parity)
+        Γ = optimize_gaussian_state(cost_function, mean_field_hamiltonian, Γ0; gradtol, optimizer_kwargs...)
+        E = cost_function(Γ)
+        if E < E_opt
+            Γ_opt, E_opt, parity_opt = Γ, E, parity
+        end
+    end
+
+    # 4. the mean-field family on the sites and bonds of H, and its parameters at the optimum
+    bonds = mean_field_bonds(H_mf, channels)
+    H_BdG_func = (η, N) -> build_H_BdG_from_bonds(η, N, bonds)
+    η = map_Γ_to_mean_field_params(Γ_opt, H_mf, channels, bonds)
+
+    # test if the ground state of the mean field Hamiltonian has also Γ_opt as its covariance matrix.
+    # The optimization stops at a derivative below gradtol, so the two matrices agree only to a multiple of gradtol.
+    Γ_ground_state = first(get_Γ_from_H_BdG(H_BdG_func(η, N), parity_opt))
+    maximum(abs, Γ_ground_state - Γ_opt) <= sqrt(gradtol) || throw(ArgumentError(
+        "The optimal covariance matrix is not the ground state of the mean-field Hamiltonian. Something went wrong during the optimization.",
+    ))
+
+    # 5. Build the Gaussian state
+    GS = GaussianState(H_BdG_func, N; η, parity_sector=parity_opt)
+    return GS
+end
+
+"""
+    MeanFieldChannel
+
+One way of pairing the four operators of the interaction term `V n_k n_l` (`k < l`) with Wick's theorem.
+Its contribution to the energy of a Gaussian state is
+
+- `channel = :hartree`:  `V ⟨n_k⟩ ⟨n_l⟩`
+- `channel = :fock`:     `-V |⟨c†_k c_l⟩|²`
+- `channel = :pairing`:  `V |⟨c_k c_l⟩|²`
+
+# Fields
+- `channel::Symbol`: `:hartree`, `:fock` or `:pairing`.
+- `k::Int`, `l::Int`: the two modes of the interaction term.
+- `V::Float64`: the strength of the interaction term.
+"""
+struct MeanFieldChannel
+    channel::Symbol
+    k::Int
+    l::Int
+    V::Float64
+end
+
+"""
+    decouple_Hamiltonian_into_mf_channels(H, Lx, Ly) -> (H_mf, channels)
+
+Mean-field decoupling of the Hamiltonian `H` with Wick's theorem.
+
+`H` is an `ITensors.OpSum` or a qp-ordered BdG matrix. The site `(i, j)` of an `OpSum` is the mode `i + (j - 1) * Lx`
+(column-major order, as in ITensors). A BdG matrix is quadratic already and has no channels.
+
+An `OpSum` can contain these terms, with a coefficient `α`:
+
+| operators                            | meaning          | effect                                                      |
+|--------------------------------------|------------------|-------------------------------------------------------------|
+| `"N"` on site `k`                    | `α n_k`          | `T[k, k] += α`                                              |
+| `"Cdag"` on `k`, `"C"` on `l`        | `α c†_k c_l`     | `T[k, l] += α`                                              |
+| `"Cdag"` on `k`, `"Cdag"` on `l`     | `α c†_k c†_l`    | `D[k, l] += α` and `D[l, k] -= α`                           |
+| `"C"` on `k`, `"C"` on `l`           | `α c_k c_l`      | checked against `D`: it must hold `D[l, k] = conj(α)`       |
+| `"N"` on `k`, `"N"` on `l`           | `α n_k n_l`      | the three channels of the bond `(k, l)` with `V = α`        |
+
+Every other term throws an `ArgumentError`. `H` has to be Hermitian: the hoppings and the pairings need their
+Hermitian conjugate terms, and the on-site terms and the interactions need real coefficients.
+
+# Returns
+- `H_mf::Hermitian`: the quadratic part of `H` as the qp-ordered BdG matrix `[T D; D† -Tᵀ]`, which stands for
+  `∑_kl T_kl c†_k c_l + ½ ∑_kl (D_kl c†_k c†_l + h.c.)`.
+- `channels::Vector{MeanFieldChannel}`: the Hartree, the Fock and the pairing channel of every interaction term,
+  ordered by the bond `(k, l)`. Empty for a quadratic `H`.
+"""
+function decouple_Hamiltonian_into_mf_channels(H::ITensors.OpSum, Lx::Int, Ly::Int)
+    
+    # mode of the lattice site `(i, j)` in column-major order, as in ITensors
+    function _mode_index(site, Lx::Int, Ly::Int)
+        (site isa Tuple{Integer,Integer} && 1 <= site[1] <= Lx && 1 <= site[2] <= Ly) || throw(ArgumentError(
+            "the site $site is not a site (i, j) of the $Lx × $Ly lattice",
+        ))
+        return site[1] + (site[2] - 1) * Lx
+    end
+    
+    N = Lx * Ly
+
+    T = zeros(ComplexF64, N, N)              # on-site terms and hoppings: ∑ T_kl c†_k c_l
+    D = zeros(ComplexF64, N, N)              # pair creation:              ½ ∑ D_kl c†_k c†_l
+    D_annihilation = zeros(ComplexF64, N, N) # the same matrix, read off the pair annihilation terms
+    interactions = Dict{Tuple{Int,Int},Float64}() # V_kl n_k n_l with k < l
+
+    for term in ITensors.terms(H)
+        α = ITensors.coefficient(term)
+        operators = ITensors.terms(ITensors.argument(term))
+        names = Tuple(ITensors.which_op(operator) for operator in operators)
+        modes = [_mode_index(ITensors.site(operator), Lx, Ly) for operator in operators]
+
+        if names == ("N",)
+            T[modes[1], modes[1]] += α
+        elseif names == ("Cdag", "C")
+            T[modes[1], modes[2]] += α
+        elseif names == ("Cdag", "Cdag")
+            # α c†_k c†_l = ½ (D_kl c†_k c†_l + D_lk c†_l c†_k) with D_kl = α = -D_lk
+            k, l = modes
+            D[k, l] += α
+            D[l, k] -= α
+        elseif names == ("C", "C")
+            # α c_k c_l is the Hermitian conjugate of conj(α) c†_l c†_k, so it stands for D_lk = conj(α) = -D_kl.
+            # D† in the BdG matrix contains this term already. It is only collected to check it against D below.
+            k, l = modes
+            D_annihilation[l, k] += conj(α)
+            D_annihilation[k, l] -= conj(α)
+        elseif names == ("N", "N")
+            k, l = minmax(modes[1], modes[2])
+            if k == l # n_k n_k = n_k
+                T[k, k] += α
+            else
+                isreal(α) || throw(ArgumentError(
+                    "interactions must be real, got $α for the term $(join(names, " ")) on the sites $(Tuple(ITensors.site.(operators)))",
+                ))
+                interactions[(k, l)] = get(interactions, (k, l), 0.0) + real(α)
+            end
+        else
+            throw(ArgumentError(
+                "the term $α × $(join(names, " ")) on the sites $(Tuple(ITensors.site.(operators))) cannot be decoupled: " *
+                "only \"N\", \"Cdag\" \"C\", \"Cdag\" \"Cdag\", \"C\" \"C\" and \"N\" \"N\" are supported",
+            ))
+        end
+    end
+    
+    isapprox(D, D_annihilation; atol=1e-10) || throw(ArgumentError(
+        "the pairing terms are not Hermitian: every \"Cdag\" \"Cdag\" term needs its Hermitian conjugate \"C\" \"C\" term",
+    ))
+    isapprox(T, T'; atol=1e-10) || throw(ArgumentError(
+        "T should be Hermitian: every hopping needs its Hermitian conjugate term and every on-site term a real coefficient",
+    ))
+
+    H_mf = Hermitian([T D; D' -transpose(T)])
+
+    channels = MeanFieldChannel[]
+    for (k, l) in sort!(collect(keys(interactions)))
+        V = interactions[(k, l)]
+        iszero(V) && continue
+        for channel in (:hartree, :fock, :pairing)
+            push!(channels, MeanFieldChannel(channel, k, l, V))
+        end
+    end
+
+    return H_mf, channels
+end
+
+function decouple_Hamiltonian_into_mf_channels(H_BdG::Hermitian, Lx::Int, Ly::Int)
+    N = Lx * Ly
+    size(H_BdG) == (2N, 2N) || throw(DimensionMismatch(
+        "H_BdG must be a 2N × 2N matrix with N = Lx * Ly = $N, got $(size(H_BdG))",
+    ))
+
+    # the BdG structure [T D; D† -Tᵀ] with an antisymmetric D
+    T = H_BdG[1:N, 1:N]
+    D = H_BdG[1:N, N+1:2N]
+    tolerance = 1e-10 * max(1.0, maximum(abs, H_BdG))
+    maximum(abs, H_BdG[N+1:2N, N+1:2N] + transpose(T)) <= tolerance || throw(ArgumentError(
+        "H_BdG is not a BdG matrix [T D; D† -Tᵀ]: its lower right block is not -Tᵀ",
+    ))
+    maximum(abs, D + transpose(D)) <= tolerance || throw(ArgumentError(
+        "H_BdG is not a BdG matrix [T D; D† -Tᵀ]: D is not antisymmetric",
+    ))
+
+    return H_BdG, MeanFieldChannel[]
+end
+
+"""
+    mean_field_bonds(H_mf, channels) -> bonds
+
+Returns the bonds `(k, l)` with `k < l` on which the Hamiltonian acts: the pairs of modes that are coupled by a
+hopping or a pairing of `H_mf` or by an interaction term of `channels`. The mean-field Hamiltonian of every Gaussian
+state has its hoppings and pairings on these bonds only.
+
+# Arguments
+- `H_mf::Hermitian`: the quadratic part of the Hamiltonian as a qp-ordered BdG matrix `[T D; D† -Tᵀ]`.
+- `channels`: the channels of its interaction, as returned by `decouple_Hamiltonian_into_mf_channels`.
+
+# Returns
+- `bonds::Vector{Tuple{Int,Int}}`: the bonds, sorted by their distance `l - k` and then by `k`. A bond counts as
+  coupled if `T[k, l]` or `D[k, l]` is not exactly zero, or if `channels` has an entry for it.
+
+For the nearest-neighbour bonds of an `Lx × Ly` lattice this is the order of `build_general_H_BdG_2D_NN`: first all
+bonds in x-direction (distance `1`), then all bonds in y-direction (distance `Lx`).
+"""
+function mean_field_bonds(H_mf::Hermitian, channels::AbstractVector{MeanFieldChannel})
+    N = size(H_mf, 1) ÷ 2
+
+    bonds = Set{Tuple{Int,Int}}()
+    for k in 1:N, l in k+1:N
+        hopping = H_mf[k, l]     # T[k, l]
+        pairing = H_mf[k, N+l]   # D[k, l]
+        if !iszero(hopping) || !iszero(pairing)
+            push!(bonds, (k, l))
+        end
+    end
+    for c in channels
+        push!(bonds, minmax(c.k, c.l))
+    end
+
+    # use column-major order of the lattice (our convention): sort by distance l - k, then by k
+    return sort!(collect(bonds); by=bond -> (bond[2] - bond[1], bond[1]))
+end
+
+"""
+    build_H_BdG_from_bonds(η, N, bonds) -> H_BdG
+
+Builds the qp-ordered BdG matrix `H_BdG = [T D; D† -Tᵀ]` of `N` modes with one on-site term per mode and one
+hopping and one pairing per bond.
+
+The parameters are ordered as `η = (on-site terms, hoppings, pairings)`, the hoppings and the pairings in the order
+of `bonds`. With the on-site term `μ_k` of the mode `k` and the hopping `t` and the pairing `Δ` of the bond `(k, l)`,
+the entries are
+
+    T[k, k] = μ_k,    T[k, l] = t,    T[l, k] = conj(t),    D[k, l] = -Δ,    D[l, k] = Δ
+
+These are the conventions of `build_general_H_BdG_2D_NN`. For the nearest-neighbour bonds of an `Lx × Ly` lattice in
+the order of `mean_field_bonds`, both functions return the same matrix for the same `η`.
+
+# Arguments
+- `η::AbstractVector{<:Number}`: the `N + 2 * length(bonds)` mean-field parameters. Complex hoppings and pairings need
+  a complex `η`.
+- `N::Int`: the number of modes.
+- `bonds`: the bonds `(k, l)` with `1 <= k < l <= N`, each of them once.
+
+# Returns
+- `H_BdG::Hermitian`: the BdG matrix of size `2N × 2N`.
+"""
+function build_H_BdG_from_bonds(η::AbstractVector{<:Number}, N::Int, bonds::AbstractVector{Tuple{Int,Int}})
+    n_bonds = length(bonds)
+    length(η) == N + 2 * n_bonds || throw(DimensionMismatch(
+        "expected $(N + 2 * n_bonds) mean-field parameters for $N modes and $n_bonds bonds, got $(length(η))",
+    ))
+    allunique(bonds) || throw(ArgumentError("every bond must appear only once"))
+
+    on_site = η[1:N]
+    hoppings = η[N+1:N+n_bonds]
+    pairings = η[N+n_bonds+1:end]
+
+    T = zeros(eltype(η), N, N)
+    D = zeros(eltype(η), N, N)
+    for k in 1:N
+        T[k, k] = on_site[k]
+    end
+    for (b, (k, l)) in enumerate(bonds)
+        1 <= k < l <= N || throw(ArgumentError("the bond ($k, $l) is not a bond (k, l) with 1 <= k < l <= $N"))
+        T[k, l] = hoppings[b]
+        T[l, k] = conj(hoppings[b])
+        D[k, l] = -pairings[b]
+        D[l, k] = pairings[b]
+    end
+
+    return Hermitian([T D; D' -transpose(T)])
+end
+
+"""
+    build_cost_function(H_mf, channels) -> cost_function
+
+Returns the function `cost_function(Γ) -> E`, the energy of the Gaussian state with the covariance matrix `Γ`.
+The quadratic part `H_mf` is linear in `Γ`. Each channel adds a product of two correlations, which are linear in `Γ` as well.
+
+With the correlations `C[k, l] = ⟨c†_k c_l⟩` and `F[k, l] = ⟨c_k c_l⟩` of the state, the energy is
+
+    E = ∑_kl T_kl C_kl + Re ∑_kl D_kl conj(F_lk) + ∑_channels E_channel
+
+where `T` and `D` are the blocks of `H_mf = [T D; D† -Tᵀ]` and `E_channel` is given in `MeanFieldChannel`.
+
+# Arguments
+- `H_mf::Hermitian`: the quadratic part of the Hamiltonian as a qp-ordered BdG matrix.
+- `channels`: the channels of its interaction, as returned by `decouple_Hamiltonian_into_mf_channels`.
+
+# Returns
+- `cost_function`: a function of the `2N × 2N` covariance matrix `Γ` (with `Γ² = -1/4`) that returns the real energy.
+"""
+function build_cost_function(H_mf::Hermitian, channels::AbstractVector{MeanFieldChannel})
+    N = size(H_mf, 1) ÷ 2
+    T = H_mf[1:N, 1:N]
+    D = H_mf[1:N, N+1:2N]
+
+    function cost_function(Γ::AbstractMatrix)
+        size(Γ) == (2N, 2N) || throw(DimensionMismatch(
+            "Γ must be a $(2N) × $(2N) matrix, got $(size(Γ))",
+        ))
+
+        C, F = get_correlators(Γ)
+
+        # quadratic part: ∑ T_kl ⟨c†_k c_l⟩ + ½ ∑ (D_kl ⟨c†_k c†_l⟩ + h.c.) with ⟨c†_k c†_l⟩ = conj(F[l, k]) = F'[k, l]
+        E = real(sum(T .* C)) + real(sum(D .* F'))
+
+        # interaction: the three Wick pairings of every term V n_k n_l
+        for c in channels
+            if c.channel == :hartree
+                E += c.V * real(C[c.k, c.k]) * real(C[c.l, c.l])
+            elseif c.channel == :fock
+                E -= c.V * abs2(C[c.k, c.l])
+            elseif c.channel == :pairing
+                E += c.V * abs2(F[c.k, c.l])
+            else
+                throw(ArgumentError("unknown mean-field channel :$(c.channel), expected :hartree, :fock or :pairing"))
+            end
+        end
+
+        return E
+    end
+
+    return cost_function
+end
+
+"""
+    get_correlators(Γ) -> (C, F)
+
+Returns the two-point correlations `C[k, l] = ⟨c†_k c_l⟩` and `F[k, l] = ⟨c_k c_l⟩` of the Gaussian state with the
+covariance matrix `Γ`.
+
+The Majorana operators are `γ_{2k-1} = c_k + c†_k` and `γ_{2k} = i (c_k - c†_k)`, so `c_k = (γ_{2k-1} - i γ_{2k}) / 2`,
+and their correlations are `⟨γ_a γ_b⟩ = δ_ab - 2i Γ_ab`. Both `C` and `F` are linear in `Γ`.
+"""
+function get_correlators(Γ::AbstractMatrix)
+    maximum(abs, imag(Γ)) <= 1e-10 || throw(ArgumentError("the covariance matrix Γ must be real"))
+    N = size(Γ, 1) ÷ 2
+
+    # the blocks of ⟨γ_a γ_b⟩ - δ_ab = -2i Γ_ab between the odd (γ_{2k-1}) and the even (γ_{2k}) Majorana operators
+    odd, even = 1:2:2N, 2:2:2N
+    Γ_oo = real(Γ[odd, odd])
+    Γ_oe = real(Γ[odd, even])
+    Γ_eo = real(Γ[even, odd])
+    Γ_ee = real(Γ[even, even])
+
+    C = (I - im * Γ_oo - Γ_oe + Γ_eo - im * Γ_ee) / 2
+    F = (-im * Γ_oo - Γ_oe - Γ_eo + im * Γ_ee) / 2
+    return C, F
+end
+
+"""
+    build_mean_field_hamiltonian(H_mf, channels) -> mean_field_hamiltonian
+
+Returns the function `mean_field_hamiltonian(Γ) -> H_MF`, the mean-field Hamiltonian of the Gaussian state with the
+covariance matrix `Γ` as a qp-ordered BdG matrix `[T_MF D_MF; D_MF† -T_MFᵀ]`.
+
+It is the Hamiltonian with two of the four operators of every interaction term replaced by their expectation value in
+`Γ`, in all ways that Wick's theorem allows. To the quadratic part `H_mf`, every channel of a term `V n_k n_l` adds
+
+- `channel = :hartree`:  the on-site terms `V ⟨n_l⟩ n_k + V ⟨n_k⟩ n_l`
+- `channel = :fock`:     the hopping `-V ⟨c†_l c_k⟩ c†_k c_l + h.c.`
+- `channel = :pairing`:  the pairing `V ⟨c_l c_k⟩ c†_k c†_l + h.c.`
+
+To first order, the energy of the Hamiltonian changes with the state like the energy of its mean-field Hamiltonian,
+`E(Γ + δΓ) - E(Γ) = ⟨H_MF⟩_{Γ + δΓ} - ⟨H_MF⟩_Γ`. This gives the derivative of `cost_function`.
+
+# Arguments
+- `H_mf::Hermitian`: the quadratic part of the Hamiltonian as a qp-ordered BdG matrix.
+- `channels`: the channels of its interaction, as returned by `decouple_Hamiltonian_into_mf_channels`.
+"""
+function build_mean_field_hamiltonian(H_mf::Hermitian, channels::AbstractVector{MeanFieldChannel})
+    N = size(H_mf, 1) ÷ 2
+    T = H_mf[1:N, 1:N]
+    D = H_mf[1:N, N+1:2N]
+
+    function mean_field_hamiltonian(Γ::AbstractMatrix)
+        size(Γ) == (2N, 2N) || throw(DimensionMismatch(
+            "Γ must be a $(2N) × $(2N) matrix, got $(size(Γ))",
+        ))
+        C, F = get_correlators(Γ)
+
+        T_MF = Matrix{ComplexF64}(T)
+        D_MF = Matrix{ComplexF64}(D)
+        for c in channels
+            k, l, V = c.k, c.l, c.V
+            if c.channel == :hartree
+                T_MF[k, k] += V * real(C[l, l])
+                T_MF[l, l] += V * real(C[k, k])
+            elseif c.channel == :fock
+                T_MF[k, l] -= V * C[l, k]
+                T_MF[l, k] -= V * C[k, l]
+            elseif c.channel == :pairing
+                D_MF[k, l] += V * F[l, k]
+                D_MF[l, k] += V * F[k, l]
+            else
+                throw(ArgumentError("unknown mean-field channel :$(c.channel), expected :hartree, :fock or :pairing"))
+            end
+        end
+
+        return Hermitian([T_MF D_MF; D_MF' -transpose(T_MF)])
+    end
+
+    return mean_field_hamiltonian
+end
+
+"""
+    optimize_gaussian_state(cost_function, mean_field_hamiltonian, Γ0; method=:LBFGS, maxiter=1000, gradtol=1e-8) -> Γ_opt
+
+Minimizes `cost_function` over the pure Gaussian states of the parity sector of `Γ0`.
+All of them are rotations `rotate_Γ(Γ0, R)` of the start `Γ0` with an orthogonal matrix `R`, so the rotation `R` is
+optimized, starting from the identity.
+
+The slope of the energy along a rotation `Γ → e^{sX} Γ e^{-sX}` with a real antisymmetric matrix `X` is
+
+    dE/ds = ¼ Tr(X [h, Γ])
+
+where `h` is the mean-field Hamiltonian of `Γ` in Majorana form (`transform_H_to_majorana_qq`). The derivative of the
+energy with respect to `R` follows as `¼ [Γ, h] R`. The state is stationary if `h` and `Γ` commute.
+
+# Arguments
+- `cost_function`: the energy `cost_function(Γ) -> E`, as returned by `build_cost_function`.
+- `mean_field_hamiltonian`: the mean-field Hamiltonian `mean_field_hamiltonian(Γ) -> H_MF`, as returned by
+  `build_mean_field_hamiltonian`.
+- `Γ0`: the covariance matrix of the initial state.
+
+# Keyword arguments
+- `method=:LBFGS`: the optimization method. Only `:LBFGS` (from Optim.jl) is implemented.
+- `maxiter=1000`: the maximal number of iterations.
+- `gradtol=1e-8`: the optimization stops when the largest entry of the derivative with respect to `R` is below `gradtol`.
+
+# Returns
+- `Γ_opt`: the covariance matrix of the optimal state. A warning is shown if the optimization did not converge.
+"""
+function optimize_gaussian_state(
+    cost_function::Function,
+    mean_field_hamiltonian::Function,
+    Γ0::AbstractMatrix;
+    method::Symbol=:LBFGS,
+    maxiter::Int=1000,
+    gradtol::Real=1e-8,
+)
+    maximum(abs, imag(Γ0)) <= 1e-10 || throw(ArgumentError("the covariance matrix Γ0 must be real"))
+    Γ_start = real(Γ0)
+
+    # the rotation R stays orthogonal during the optimization (Stiefel manifold of orthogonal matrices).
+    # After each step R is made orthogonal again with a Cholesky decomposition (:CholQR). Optim's default uses an SVD
+    # (gesdd), which is unreliable for matrices whose singular values are all equal. :CholQR is also faster so the choice is clear.
+    if method == :LBFGS
+        optimizer = Optim.LBFGS(; manifold=Optim.Stiefel(:CholQR))
+    else
+        throw(ArgumentError("unknown optimization method :$method, only :LBFGS is implemented"))
+    end
+
+    # the energy and its derivative as functions of the rotation R
+    energy(R) = cost_function(rotate_Γ(Γ_start, R))
+    function energy_derivative!(dE_dR, R)
+        Γ = rotate_Γ(Γ_start, R)
+        h = transform_H_to_majorana_qq(Matrix(mean_field_hamiltonian(Γ)))
+        dE_dR .= (Γ * h - h * Γ) * R ./ 4
+        return dE_dR
+    end
+
+    R_start = Matrix{Float64}(I, size(Γ_start)...)
+    options = Optim.Options(; iterations=maxiter, g_abstol=gradtol)
+    result = Optim.optimize(energy, energy_derivative!, R_start, optimizer, options)
+
+    Optim.converged(result) || @warn "the optimization of the Gaussian state did not converge" iterations = Optim.iterations(result) largest_derivative = Optim.g_residual(result)
+
+    Γ_opt = rotate_Γ(Γ_start, Optim.minimizer(result))
+
+    # parity cannot change during optimization, but check anyway
+    getParity(Γ_opt) == getParity(Γ_start) || error("the optimization changed the fermion parity of the state")
+    return Γ_opt
+end
+
+"""
+    rotate_Γ(Γ, R) -> R Γ Rᵀ
+
+Rotates the Majorana operators of the Gaussian state with the covariance matrix `Γ` by the real orthogonal matrix `R`.
+The result is the covariance matrix of a Gaussian state again. A rotation with `det(R) = 1` keeps the parity.
+"""
+function rotate_Γ(Γ::AbstractMatrix, R::AbstractMatrix)
+    isreal(R) || throw(ArgumentError("R must be real"))
+    transpose(R) * R ≈ I || throw(ArgumentError("R must be orthogonal"))
+
+    Γ_rotated = R * Γ * transpose(R)
+    return (Γ_rotated - transpose(Γ_rotated)) / 2 # the rotation keeps Γ antisymmetric only up to rounding errors
+end
+
+"""
+    random_gaussian_covariance_matrix(N; parity=0) -> Γ
+
+Returns the covariance matrix `Γ` of a random pure Gaussian state of `N` modes in the parity sector `parity`
+(`0` = even, `1` = odd).
+
+The state is a random rotation `rotate_Γ(Γ_ref, R)` of a reference state `Γ_ref`: the vacuum in the even sector,
+and the vacuum with the last mode occupied in the odd sector. `R` is uniformly distributed over the rotations with
+`det(R) = 1`.
+"""
+function random_gaussian_covariance_matrix(N::Int; parity::Int=0)
+    parity in (0, 1) || throw(ArgumentError("parity must be 0 (even) or 1 (odd), got $parity"))
+
+    # reference state: Γ[2k-1, 2k] = 1/2 for an empty mode and -1/2 for an occupied mode
+    Γ_ref = zeros(2N, 2N)
+    for k in 1:N
+        occupied = parity == 1 && k == N
+        Γ_ref[2k-1, 2k] = occupied ? -0.5 : 0.5
+        Γ_ref[2k, 2k-1] = -Γ_ref[2k-1, 2k]
+    end
+
+    # random orthogonal matrix from the QR decomposition of a Gaussian random matrix
+    Q, upper = qr(randn(2N, 2N))
+    R = Matrix(Q) * Diagonal(sign.(diag(upper)))
+    if det(R) < 0 # a reflection would change the parity
+        R[:, 1] .*= -1
+    end
+
+    return rotate_Γ(Γ_ref, R)
+end
+
+"""
+    map_Γ_to_mean_field_params(Γ, H_mf, channels, bonds) -> η
+
+Returns the parameters `η` of the mean-field family `build_H_BdG_from_bonds(η, N, bonds)` for which
+`build_H_BdG_from_bonds(η, N, bonds)` is the mean-field Hamiltonian of the Gaussian state with the covariance matrix
+`Γ`, for the Hamiltonian with the quadratic part `H_mf` and the interaction channels `channels`.
+
+The optimal state is an eigenstate of its own mean-field Hamiltonian, i.e. of the Hamiltonian with two of the four
+operators of each interaction term replaced by their expectation value in `Γ`. `η` are the entries of this
+Hamiltonian: its on-site terms, and its hoppings and pairings on `bonds`.
+
+A `GaussianState` built from `η` is the lowest state of this Hamiltonian in its parity sector: the ground state, or
+the ground state with one quasi-particle in the lowest level if the ground state has the other parity. For a
+quadratic Hamiltonian this is the optimal state. For an interacting Hamiltonian the optimal state can have its
+quasi-particle in a higher level, because the mean-field Hamiltonian depends on the state and the energy is not the
+sum of the level energies. Then the `GaussianState` built from `η` is not the optimal state.
+
+# Arguments
+- `Γ`: the covariance matrix of the optimal Gaussian state.
+- `H_mf::Hermitian`: the quadratic part of the Hamiltonian as a qp-ordered BdG matrix.
+- `channels`: the channels of its interaction, as returned by `decouple_Hamiltonian_into_mf_channels`.
+- `bonds`: the bonds of the mean-field family, as returned by `mean_field_bonds`.
+
+# Returns
+- `η`: the `N + 2 * length(bonds)` parameters in the order `(on-site terms, hoppings, pairings)`. It is a real vector
+  if the imaginary parts of all hoppings and pairings are below `1e-6` times the largest parameter, and a complex
+  vector otherwise.
+"""
+function map_Γ_to_mean_field_params(
+    Γ::AbstractMatrix,
+    H_mf::Hermitian,
+    channels::AbstractVector{MeanFieldChannel},
+    bonds::AbstractVector{Tuple{Int,Int}},
+)
+    N = size(H_mf, 1) ÷ 2
+    H_MF = build_mean_field_hamiltonian(H_mf, channels)(Γ)
+
+    # the entries of H_MF = [T D; D† -Tᵀ] in the conventions of build_H_BdG_from_bonds
+    on_site = [H_MF[k, k] for k in 1:N]          # T[k, k]
+    hoppings = [H_MF[k, l] for (k, l) in bonds]    # T[k, l]
+    pairings = [-H_MF[k, N+l] for (k, l) in bonds] # -D[k, l]
+    η = ComplexF64[on_site; hoppings; pairings]
+
+    # a real mean-field Hamiltonian gets real parameters; its imaginary parts are only the error of the optimization
+    if maximum(abs, imag(η)) <= 1e-6 * maximum(abs, η)
+        return real(η)
+    end
+    return η
+end

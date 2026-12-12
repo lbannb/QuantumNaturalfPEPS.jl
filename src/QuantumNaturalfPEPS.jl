@@ -18,6 +18,7 @@ using QuantumNaturalGradient
 
 using MatrixFactorizations
 using SkewLinearAlgebra
+import Optim
 
 include("TrialStates/TrialStates.jl")
 
@@ -33,7 +34,6 @@ include("Ek.jl")
 include("Ok_and_Ek.jl")
 include("Observables.jl")
 include("Hamiltonians.jl")
-include("TrialStates/PartonMeanFieldStates.jl")
 
 include("Operations/Operations.jl")
 include("Properties/Properties.jl")
