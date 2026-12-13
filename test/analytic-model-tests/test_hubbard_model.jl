@@ -289,3 +289,5 @@ end
         end
     end
 end;
+
+# TODO: do t,U=1 for 3x3 and use the exat mf as start and then do joint optimization then compare to ED
