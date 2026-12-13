@@ -17,6 +17,10 @@ using Test
           (get_cdw_order_param_wick), which is exact for a Gaussian state, and compared with the exact value.
           It is not sampled: at U=0 the state is not an eigenstate of M^2, so a sampled value has a statistical error.
 
+    The two limits do not test the Fock channel of the interaction: at U=0 there is no interaction, and at t=0 the
+    ground state is a product state, for which the Fock term vanishes. It is tested on two sites with t ≠ 0 and U ≠ 0,
+    where the ground state is still a Gaussian state (see the end of the theory part).
+
     Theory:
 
     The spinless Hubbard model is defined as:
@@ -129,7 +133,24 @@ using Test
 
             On the 4x4 lattice get_optimal_gaussian_state returns 8 particles in the even sector (k = 2) and
             7 particles in the odd sector (k = 1). The test uses the odd sector there
-            (parity_sector_when_degenerate = 1), where ⟨M^2⟩ = 6 + 1 = 7 is exact.
+            (parity_sector = 1), where ⟨M^2⟩ = 6 + 1 = 7 is exact.
+
+        Two sites with t ≠ 0 and U ≠ 0 (one bond):
+            H = -t (c†_1 c_2 + h.c.) + U n_1 n_2 - U/2 (n_1 + n_2)
+            H conserves the particle number:
+                - 0 particles:  E = 0
+                - 2 particles:  E = U - U = 0
+                - 1 particle:   E = -t - U/2 in the orbital (c†_1 + c†_2)/√2, and +t - U/2 in the other one
+            For t > 0 and U > 0 the ground state has one particle and
+                E = -t - U/2
+            A state with one particle is a Slater determinant, so it is a Gaussian state and the optimization must
+            find this energy exactly.
+
+            In this state ⟨n_1 n_2⟩ = 0, as there is only one particle. Wick's theorem gives the same from two terms
+            that cancel, with n_1 = n_2 = 1/2 and C_12 = ⟨c†_1 c_2⟩ = 1/2:
+                ⟨n_1 n_2⟩ = n_1 n_2 - |C_12|^2 = 1/4 - 1/4        (Hartree term - Fock term)
+            So the exact energy is only reached if the Fock term has the right size and sign.
+            Without the Fock term the lowest energy would be -t - U/2 + U/4.
 =#
 
 Random.seed!(1234)
@@ -154,7 +175,7 @@ function get_cdw_order_param_wick(Γ, Lx, Ly)
     return sum(s .* n)^2 + sum(n) - sum(s[a] * s[b] * (abs2(C[a, b]) - abs2(F[a, b])) for a in eachindex(s), b in eachindex(s))
 end
 
-function run_hubbard_test(Lx, Ly, t, U; nruns=1, nsamples_measure=100, gradtol=1e-8, maxiter=500, hopping=:uniform, parity_sector_when_degenerate=0)
+function run_hubbard_test(Lx, Ly, t, U; nruns=10, nsamples_measure=25, gradtol=1e-8, maxiter=500, hopping=:uniform, parity_sector=nothing)
     N = Lx * Ly
     N_bonds = get_number_of_bonds(Lx, Ly)
 
@@ -193,11 +214,12 @@ function run_hubbard_test(Lx, Ly, t, U; nruns=1, nsamples_measure=100, gradtol=1
 
     # run with different random initializations
     for _ in 1:nruns
-        GS = QuantumNaturalfPEPS.get_optimal_gaussian_state(Hubbard_ham, Lx, Ly; gradtol=gradtol, maxiter=maxiter, parity_sector_when_degenerate=parity_sector_when_degenerate)
+        GS, E_GS = QuantumNaturalfPEPS.get_optimal_gaussian_state(Hubbard_ham, Lx, Ly; gradtol=gradtol, maxiter=maxiter, parity_sector=parity_sector)
 
         # measure the energy on the final state. The state is an eigenstate of H in both limits, so every sample gives E exactly.
         E, E_err, _ =QuantumNaturalfPEPS.weighted_mean_error(QuantumNaturalfPEPS.get_ExpectationValue(peps, ham_op; trial_state=GS, it=nsamples_measure)...)
         @test isapprox(E, E_exact; atol=1e-13)
+        @test isapprox(E_GS, E_exact; atol=1e-13) # the energy that is returned with the state
 
         # CDW order parameter of the final state: exact from its covariance matrix with Wick's theorem, not sampled
         CDW_order_param = get_cdw_order_param_wick(GS.Γ, Lx, Ly)
@@ -210,11 +232,13 @@ function run_hubbard_test(Lx, Ly, t, U; nruns=1, nsamples_measure=100, gradtol=1
             N_negative = (N - N_zero) ÷ 2 # the levels come in pairs ±ε, so half of the nonzero ones are negative
             N_particles = N / 2 - sum(real(GS.Γ[2a-1, 2a]) for a in 1:N)
             N_filled_zero = round(Int, N_particles - N_negative)
-            @test isapprox(N_particles, N_negative + N_filled_zero; atol=1e-13) # all negative levels are filled
+            @test isapprox(N_particles, N_negative + N_filled_zero; atol=1e-13) # the particle number is a whole number
             @test N_filled_zero in (0, 1)
             N_negative + N_filled_zero
         end
-        @test isapprox(CDW_order_param, CDW_order_param_exact; atol=1e-13)
+        # Default tolerance of ≈ (relative, √eps ≈ 1.5e-8): the value is a sum of N^2 terms, so its rounding error
+        # grows with N^2, and the nearest wrong value is a whole number away.
+        @test CDW_order_param ≈ CDW_order_param_exact
     end
 end
 
@@ -230,7 +254,7 @@ end
         t, U = 1.0, 0.0
         # 4 zero levels: both parity sectors have the same energy. The odd sector fills one zero level,
         # where ⟨M^2⟩ has an exact value (the even sector fills two, where it has none).
-        run_hubbard_test(Lx, Ly, t, U; parity_sector_when_degenerate=1)
+        run_hubbard_test(Lx, Ly, t, U; parity_sector=1)
     end
 end
 
@@ -245,5 +269,23 @@ end
     @testset "U=0" begin
         t, U = 1.0, 0.0
         run_hubbard_test(Lx, Ly, t, U; hopping=:pi_flux)
+    end
+end
+
+@testset "spinless Hubbard model - two sites with t and U (Hartree and Fock channel)" begin
+    t, U = 1.0, 1.0
+
+    # one bond in x-direction and one bond in y-direction
+    @testset "$(Lx)x$(Ly)" for (Lx, Ly) in ((2, 1), (1, 2))
+        Hubbard_ham = QuantumNaturalfPEPS.hamiltonian_hubbard(t, U, Lx, Ly)
+
+        # run with different random initializations
+        for _ in 1:10
+            GS, E_GS = QuantumNaturalfPEPS.get_optimal_gaussian_state(Hubbard_ham, Lx, Ly)
+
+            # the ground state has one particle and the energy -t - U/2 (without the Fock term: -t - U/2 + U/4)
+            @test E_GS ≈ -t - U / 2
+            @test GS.parity_sector == 1
+        end
     end
 end;

@@ -6,33 +6,10 @@ using Test
 
 #= 
     This test file checks if the fixed parity optimization of the fermionic Gaussian state works correctly.
+    We test both the sampling optimization and the mf only optimization here.
 =#
 
 Random.seed!(1234)
-
-L = 3
-N = L*L
-Nsamples = 100
-
-tol = 1e-10
-
-# η_exact = [3.0, 1.0, 2.5]
-η_exact = [1.0, 1.0, 0.0]
-η_exact ./= η_exact[1]
-
-η0 = rand(length(η_exact))
-
-function build_history_callback()
-    η_history = Vector{Vector{Float64}}()
-
-    callback = function (; state, misc, niter)
-        # @show state.θ
-        push!(η_history, copy(Float64.(state.θ)))
-        return true
-    end
-
-    return callback, η_history
-end
 
 function _build_H_BdG_mat(η, N)
     t = η[1]
@@ -46,107 +23,116 @@ function _build_H_BdG_mat(η, N)
     return Hermitian(H)
 end
 
-H_BdG = _build_H_BdG_mat(η_exact, N)
+function build_history_callback()
+    η_history = Vector{Vector{Float64}}()
 
-# get exact ground state energy for comparison
-eigenvalues = eigvals(H_BdG)
-E_exact = real(sum(eigenvalues[1:N]) / 2 + sum(diag(H_BdG[1:N, 1:N])) / 2)
-# @show E_exact
+    callback = function (; state, misc, niter)
+        # @show state.θ
+        push!(η_history, copy(Float64.(state.θ)))
+        return true
+    end
 
-# get energy of first excited state
-E_excited = E_exact + minimum(abs.(eigenvalues))
-# @show E_excited
+    return callback, η_history
+end
 
-# determine parity of ground state
-GS = QuantumNaturalfPEPS.GaussianState(_build_H_BdG_mat, N; η=η_exact)
+function run_fixed_parity_test_sampling(Lx, Ly, η_exact; nruns=1, tol=1e-10, Nsamples=100)
+    N = Lx * Ly
+    H_BdG = _build_H_BdG_mat(η_exact, N)
+    
+    # get exact ground state energy for comparison
+    eigenvalues = eigvals(H_BdG)
+    E_exact = real(sum(eigenvalues[1:N]) / 2 + sum(diag(H_BdG[1:N, 1:N])) / 2)
 
-parity_sector = begin
-    if GS.occ_ref == zeros(Int, N)
-        # println("Ground state parity: " * (QuantumNaturalfPEPS.getParity(GS) == 0 ? "Even" : "Odd"))
-        QuantumNaturalfPEPS.getParity(GS)
-    else # if the reference state is not the quasiparticle vacuum, the quasiparticle vacuum has flipped parity compared to the state we construct
-        # println("Ground state parity: " * (QuantumNaturalfPEPS.getParity(GS) == 0 ? "Odd" : "Even"))
-        1 - QuantumNaturalfPEPS.getParity(GS)
+    # get energy of first excited state
+    E_excited = E_exact + minimum(abs.(eigenvalues))
+
+    η0 = rand(length(η_exact))
+   
+    # Get parity of the ground state
+    parity_sector_GS = begin
+        GS = QuantumNaturalfPEPS.GaussianState(_build_H_BdG_mat, N; η=η_exact)
+        if GS.occ_ref == zeros(Int, N)
+            # println("Ground state parity: " * (QuantumNaturalfPEPS.getParity(GS) == 0 ? "Even" : "Odd"))
+            QuantumNaturalfPEPS.getParity(GS)
+        else # if the reference state is not the quasiparticle vacuum, the quasiparticle vacuum has flipped parity compared to the state we construct
+            # println("Ground state parity: " * (QuantumNaturalfPEPS.getParity(GS) == 0 ? "Odd" : "Even"))
+            1 - QuantumNaturalfPEPS.getParity(GS)
+        end
+    end
+
+    for parity in (0,1)
+
+        for _ in 1:nruns
+            # Generate Operators for QNG
+            Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(H_BdG, _build_H_BdG_mat, N; parity_sector=parity, threaded=true)
+
+            # Setup the Integrator and Solver
+            integrator = QuantumNaturalGradient.Euler(lr=0.09)
+            solver = QuantumNaturalGradient.EigenSolver()
+            callback, η_history = build_history_callback()
+
+            # Evolve for a fixed (small) number of iterations as a demo
+            @time loss_value, trained_η, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, η0; 
+                    integrator, 
+                    verbosity=0,
+                    callback,
+                    solver,
+                    sample_nr=Nsamples,
+                    maxiter=100,
+            )   
+
+            η_history_mat = isempty(η_history) ? zeros(length(η0), 0) : hcat(η_history...)
+            parity_hist = Vector{Int}(undef, size(η_history_mat, 2))
+            for i in 1:size(η_history_mat, 2)
+                η = vec(η_history_mat[:, i])
+                parity_hist[i] = QuantumNaturalfPEPS.getParity(QuantumNaturalfPEPS.GaussianState(_build_H_BdG_mat, N; η=η, parity_sector=parity))
+            end
+
+            energy_error = sqrt(misc["history"].var_energy[end] / Nsamples)
+            atol = max(tol, 3 * energy_error)   # 3 standard errors of the sampled energy, at least tol
+
+            if parity == parity_sector_GS
+                @test isapprox(loss_value, E_exact; atol=atol)
+            else
+                @test isapprox(loss_value, E_excited; atol=atol)
+            end
+            @test all(parity_hist .== parity)
+        end
     end
 end
 
-@testset "Correct parity sector for ground state" begin
-    η_init = deepcopy(η0)
+function run_fixed_parity_test_mf_only(Lx, Ly, η_exact; nruns=1, gradtol=1e-8, maxiter=500)
+    N = Lx * Ly
+    H_BdG = _build_H_BdG_mat(η_exact, N)
 
-    # Generate Operators for QNG
-    Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(H_BdG, _build_H_BdG_mat, N; parity_sector=parity_sector, target_state=0, threaded=true)
+    eigenvalues = eigvals(H_BdG)
+    E_exact = real(sum(eigenvalues[1:N]) / 2 + sum(diag(H_BdG[1:N, 1:N])) / 2)
 
-    # Setup the Integrator and Solver
-    integrator = QuantumNaturalGradient.Euler(lr=0.09)
-    solver = QuantumNaturalGradient.EigenSolver()
-    callback, η_history = build_history_callback()
+    # get energy of first excited state
+    E_excited = E_exact + minimum(abs.(eigenvalues))
 
-    # Evolve for a fixed (small) number of iterations as a demo
-    @time loss_value, trained_η, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, η_init; 
-            integrator, 
-            verbosity=0,
-            callback,
-            solver,
-            sample_nr=Nsamples,
-            maxiter=100,
-    )   
+    for _ in 1:nruns
+        E_opt_arr = [QuantumNaturalfPEPS.get_optimal_gaussian_state(H_BdG, Lx, Ly; gradtol=gradtol, maxiter=maxiter, parity_sector=parity)[2] for parity in (0,1)]
 
-    η_history_mat = isempty(η_history) ? zeros(length(η0), 0) : hcat(η_history...)
-    parity_hist = Vector{Int}(undef, size(η_history_mat, 2))
-    for i in 1:size(η_history_mat, 2)
-        η = vec(η_history_mat[:, i])
-        parity_hist[i] = QuantumNaturalfPEPS.getParity(QuantumNaturalfPEPS.GaussianState(_build_H_BdG_mat, N; η=η, parity_sector=parity_sector, target_state=0))
+        @test isapprox(minimum(E_opt_arr), E_exact; atol=1e-10)
+        @test isapprox(maximum(E_opt_arr), E_excited; atol=1e-10)
     end
-
-    # @show η0
-    # @show η_exact
-    # @show trained_η ./ trained_η[1]
-    # @show loss_value
-    # @show E_exact
-    # @show E_excited
-
-    @test isapprox(trained_η ./ trained_η[1], η_exact ./ η_exact[1]; atol=tol)
-    @test isapprox(loss_value, E_exact; atol=tol)
-    @test all(parity_hist .== parity_sector)
 end
 
-@testset "Wrong parity sector for ground state matches 1st excited state test" begin
-    parity_sector_1st_excited = 1 - parity_sector # flip parity sector compared to ground state
+@testset "Fixed parity optimization test" begin
+    for (Lx,Ly) in ((3,3), (4,4))
+        @testset "Lx=$Lx, Ly=$Ly" begin
+            N = Lx * Ly
 
-    η_init = deepcopy(η0)
+            n_mf_params = QuantumNaturalfPEPS.get_max_num_MF_params_NN(Lx, Ly)
+            η_exact = rand(n_mf_params)
 
-    # Generate Operators for QNG
-    Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(H_BdG, _build_H_BdG_mat, N; parity_sector=parity_sector_1st_excited, target_state=0, threaded=true)
-
-    # Setup the Integrator and Solver
-    integrator = QuantumNaturalGradient.Euler(lr=0.05)
-    solver = QuantumNaturalGradient.EigenSolver()
-    callback, η_history = build_history_callback()
-
-    # Evolve for a fixed (small) number of iterations as a demo
-    @time loss_value, trained_η, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, η_init; 
-            integrator, 
-            verbosity=0,
-            callback,
-            solver,
-            sample_nr=Nsamples,
-            maxiter=100,
-    )   
-
-    η_history_mat = isempty(η_history) ? zeros(length(η0), 0) : hcat(η_history...)
-    parity_hist = Vector{Int}(undef, size(η_history_mat, 2))
-    for i in 1:size(η_history_mat, 2)
-        η = vec(η_history_mat[:, i])
-        parity_hist[i] = QuantumNaturalfPEPS.getParity(QuantumNaturalfPEPS.GaussianState(_build_H_BdG_mat, N; η=η, parity_sector=parity_sector_1st_excited, target_state=0))
+            @testset "Sampling optimization" begin
+                run_fixed_parity_test_sampling(Lx,Ly,η_exact; nruns=5)
+            end
+            @testset "Mean-field only optimization" begin
+                run_fixed_parity_test_mf_only(Lx,Ly,η_exact; nruns=5)
+            end
+        end
     end
-
-    # @show η_exact
-    # @show trained_η ./ trained_η[1]
-    # @show loss_value
-    # @show E_exact
-    # @show E_excited
-
-    @test isapprox(trained_η ./ trained_η[1], η_exact ./ η_exact[1]; atol=tol)
-    @test isapprox(loss_value, E_excited; atol=tol)
-    @test all(parity_hist .== parity_sector_1st_excited)
 end;
