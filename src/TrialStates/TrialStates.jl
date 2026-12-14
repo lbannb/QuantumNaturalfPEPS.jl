@@ -46,4 +46,5 @@ trial_amplitude_cache(state::AbstractTrialState, sample) = state
 trial_amplitude_cache(state::FrozenTrialState, sample) = trial_amplitude_cache(state.state, sample)
 
 include("GaussianState.jl")
+include("GaussianSuperposition.jl")
 include("GutzwillerProjectedState.jl")

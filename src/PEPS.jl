@@ -199,6 +199,48 @@ function PEPS(::Type{S}, hilbert::Matrix{Index{Int64}}; bond_dim::Int64=1, tenso
     return PEPS(tensors, bond_dim; kwargs...)
 end
 
+"""
+    near_uniform_peps([S,] hilbert::Matrix{Index{Int64}}; bond_dim, noise=0.3, α=3.0, kwargs...)
+
+A PEPS close to the uniform product state, as the start of an optimization together with a trial state:
+```
+    T[s, k₁, …, k₄] = δ(k₁ = … = k₄ = 1) + noise * R[s, k₁, …, k₄]
+```
+Every tensor is 1 in the first state of all its bonds, for every physical state `s`. This part alone gives every
+configuration the same amplitude, so the joint state is exactly the trial state.
+
+`R` are normal random numbers with the decaying spectrum `k^(-α)` on every bond (`multiply_algebraic_spectrum!`),
+which keeps the PEPS well contractable (arXiv:2503.12557). The random part is needed: the exactly uniform PEPS cannot
+be optimized. Its derivatives in all entangling directions vanish, so it stays a product state.
+
+# Arguments
+- `S=Float64`: the element type of the tensors.
+- `hilbert`: the site indices.
+
+# Keyword arguments
+- `bond_dim`: the bond dimension.
+- `noise=0.3`: the size of the random part. Measured for the spinless Hubbard model with bond dimension 2 on the 3×3
+  and 3×4 lattices: with 0.03 and 0.1 the first steps of the optimization are unstable (the natural gradient amplifies
+  the noise), with 0.3 and 1.0 they are not.
+- `α=3.0`: the exponent of the spectrum per bond, which is 1.5 per leg as in arXiv:2503.12557.
+- All other keyword arguments are passed to `PEPS`.
+"""
+function near_uniform_peps(::Type{S}, hilbert::Matrix{Index{Int64}}; bond_dim::Int64, noise::Real=0.3, α::Real=3.0, kwargs...) where {S<:Number}
+    normal_tensor(::Type{ElT}, ingoing_inds, outgoing_inds) where {ElT<:Number} =
+        ITensor(randn(ElT, dim.(ingoing_inds)..., dim.(outgoing_inds)...), ingoing_inds..., outgoing_inds...)
+    peps = PEPS(S, hilbert; bond_dim, tensor_init=normal_tensor, kwargs...)
+    multiply_algebraic_spectrum!(peps, α)
+    for i in 1:size(peps, 1), j in 1:size(peps, 2)
+        site = siteind(peps, i, j)
+        links = Tuple(linkinds(peps, i, j))
+        tensor = noise .* Array(peps[i, j], site, links...)
+        tensor[:, ones(Int, length(links))...] .= 1 # the entries with all bonds in their first state
+        peps[i, j] = ITensor(tensor, site, links...)
+    end
+    return peps
+end
+near_uniform_peps(hilbert::Matrix{Index{Int64}}; kwargs...) = near_uniform_peps(Float64, hilbert; kwargs...)
+
 # alternative initializer that initializes the peps as an isopeps
 #   |
 #   v /

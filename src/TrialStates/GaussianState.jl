@@ -2399,7 +2399,8 @@ mean-field ground state of a family of quadratic Hamiltonians whose parameters a
   It is shown once per sector, not for every start. With a given `parity_sector` only this sector is checked,
   with `nothing` both are, because both energies decide which sector is returned.
 - `gradtol=1e-8`: the tolerance of the optimization, passed to `optimize_gaussian_state`. It also sets the tolerances
-  of the final check (see below).
+  of the final check and of the detection of symmetry-broken states (see below).
+- `return_all_symmetry_broken_states=false`: if `true`, all symmetry-broken states (see below) are returned, not only one.
 - All other keyword arguments are passed to `optimize_gaussian_state`.
 
 # Returns
@@ -2407,6 +2408,22 @@ mean-field ground state of a family of quadratic Hamiltonians whose parameters a
   on-site term per site and one hopping and one pairing per bond on which `H` acts (`build_H_BdG_from_bonds`).
   Its parameters `η` are those of the optimal state.
 - `E::Float64`: the energy of the returned state for `H`, from Wick's theorem.
+
+With `return_all_symmetry_broken_states=true` both are vectors, `(Vector{GaussianState}, Vector{Float64})`, with one
+entry per symmetry-broken state. The first entry is the state returned without this keyword. For a unique optimum or a
+continuous family of optimal states the vectors have length 1.
+
+# Symmetry-broken states
+The mean field can break a symmetry of `H`. Then there are several different optimal states, related by the symmetry,
+and the ground state of `H` is closer to a superposition of them (see `GaussianSuperposition`). The starts of the
+returned sector that reach its lowest energy (to `gradtol`) are compared. Two of them are the same state if their
+covariance matrices agree to `sqrt(gradtol)`. There are three cases:
+- All starts end in the same state: the optimum is unique.
+- A few different states, each found by several starts: a broken discrete symmetry. These are the symmetry-broken
+  states. Without `return_all_symmetry_broken_states` a warning is given and only the first of them is returned.
+- Every start ends in a different state: the optimal states form a continuous family (zero modes, or a broken
+  continuous symmetry). As for a unique optimum, one state is returned and there is no warning.
+With too few starts a second state can be missed, or a discrete symmetry can look like a continuous family.
 
 # Final check
 The returned state is the lowest state of the mean-field Hamiltonian in the returned parity sector. In the sector of
@@ -2429,6 +2446,7 @@ function get_optimal_gaussian_state(
     parity_sector::Union{Nothing,Int}=nothing,
     nstarts::Int=5,
     gradtol::Real=1e-8,
+    return_all_symmetry_broken_states::Bool=false,
     optimizer_kwargs...,
 )
     parity_sector in (nothing, 0, 1) || throw(ArgumentError(
@@ -2445,13 +2463,16 @@ function get_optimal_gaussian_state(
     mean_field_hamiltonian = build_mean_field_hamiltonian(H_mf, channels)
 
     # 3. the best state of every parity sector over several random starts (index 1 = even, 2 = odd sector)
+    # All starts are kept as well, to find the different states with the lowest energy below.
     Γ_sector = Vector{Matrix{Float64}}(undef, 2)
     E_sector = [Inf, Inf]
     convergence_sector = Vector{Any}(undef, 2)
+    starts_sector = [Tuple{Float64,Matrix{Float64}}[] for _ in 1:2] # (energy, covariance matrix) of every start
     for parity in [0,1], _ in 1:nstarts # 0 = even, 1 = odd sector
         Γ0 = random_gaussian_covariance_matrix(N; parity)
         Γ, convergence = optimize_gaussian_state(cost_function, mean_field_hamiltonian, Γ0; gradtol, optimizer_kwargs...)
         E = cost_function(Γ)
+        push!(starts_sector[parity+1], (E, Γ))
         if E < E_sector[parity+1]
             Γ_sector[parity+1], E_sector[parity+1], convergence_sector[parity+1] = Γ, E, convergence
         end
@@ -2474,33 +2495,58 @@ function get_optimal_gaussian_state(
         @warn "The optimization of the best state of the $(parity == 0 ? "even" : "odd") parity sector did not converge. It stopped after $(convergence.iterations) iterations with the largest derivative $(convergence.largest_derivative) (gradtol = $gradtol). A larger maxiter may help."
     end
 
+    # The different states among the starts of the returned sector that reached its lowest energy. The list starts with
+    # Γ_opt, the state that is returned without return_all_symmetry_broken_states. Two starts are the same state if their
+    # covariance matrices agree to sqrt(gradtol): an error of sqrt(gradtol) in the covariance matrix is an error of
+    # gradtol in the energy, so the optimization fixes the covariance matrix only to this accuracy.
+    Γ_lowest = [Γ for (E, Γ) in starts_sector[parity_opt+1] if E - E_opt <= gradtol * max(1, abs(E_opt))]
+    Γ_different = [Γ_opt]
+    for Γ in Γ_lowest
+        if all(maximum(abs, Γ - Γ_known) > sqrt(gradtol) for Γ_known in Γ_different)
+            push!(Γ_different, Γ)
+        end
+    end
+    # A few states that several starts share: the mean field breaks a discrete symmetry of H. If every start ended in a
+    # different state, the optimal states form a continuous family (zero modes, or a broken continuous symmetry). Then,
+    # as for a unique optimum, only Γ_opt is used.
+    symmetry_broken = 1 < length(Γ_different) < length(Γ_lowest)
+    if symmetry_broken && !return_all_symmetry_broken_states
+        @warn "The optimization found $(length(Γ_different)) different states with the lowest energy $E_opt. The mean field breaks a symmetry of the Hamiltonian, so the returned state is only one of them. Use return_all_symmetry_broken_states=true to get all of them."
+    end
+    Γ_returned = symmetry_broken && return_all_symmetry_broken_states ? Γ_different : [Γ_opt]
+
     # 4. the mean-field family on the sites and bonds of H, and its parameters at the optimum
     bonds = mean_field_bonds(H_mf, channels)
     H_BdG_func = (η, N) -> build_H_BdG_from_bonds(η, N, bonds)
-    η = map_Γ_to_mean_field_params(Γ_opt, H_mf, channels, bonds)
+    states = GaussianState[]
+    energies = Float64[]
+    for Γ in Γ_returned
+        η = map_Γ_to_mean_field_params(Γ, H_mf, channels, bonds)
 
-    # test if the lowest state of the mean field Hamiltonian in this sector has the optimal energy. This is its ground
-    # state in the sector of lower energy, and the state with one quasi-particle more in the other sector.
-    # The energies are compared and not the covariance matrices, because the optimal state need not be unique.
-    # An error of sqrt(gradtol) in the covariance matrix is an error of gradtol in the energy.
-    Γ_lowest_state = first(get_Γ_from_H_BdG(H_BdG_func(η, N), parity_opt))
-    E_lowest_state = cost_function(Γ_lowest_state)
-    ΔE = E_lowest_state - E_opt
-    if abs(ΔE) > gradtol * max(1, abs(E_opt))
-        if is_lowest_sector
-            throw(ArgumentError(
-                "The ground state of the mean-field Hamiltonian does not have the optimal energy (difference $ΔE). Something went wrong during the optimization.",
-            ))
-        else
-            # expected for an interacting H: the best state of the higher sector is usually not the lowest state
-            # of its own mean-field Hamiltonian in that sector, so it cannot be built
-            @warn "The best state of the $(parity_opt == 0 ? "even" : "odd") parity sector is not the lowest state of its mean-field Hamiltonian in this sector. The returned state is this lowest state. Its energy is $ΔE above the optimum $E_opt of the sector."
+        # test if the lowest state of the mean field Hamiltonian in this sector has the optimal energy. This is its ground
+        # state in the sector of lower energy, and the state with one quasi-particle more in the other sector.
+        # The energies are compared and not the covariance matrices, because the optimal state need not be unique.
+        # An error of sqrt(gradtol) in the covariance matrix is an error of gradtol in the energy.
+        Γ_lowest_state = first(get_Γ_from_H_BdG(H_BdG_func(η, N), parity_opt))
+        E_lowest_state = cost_function(Γ_lowest_state)
+        ΔE = E_lowest_state - E_opt
+        if abs(ΔE) > gradtol * max(1, abs(E_opt))
+            if is_lowest_sector
+                throw(ArgumentError(
+                    "The ground state of the mean-field Hamiltonian does not have the optimal energy (difference $ΔE). Something went wrong during the optimization.",
+                ))
+            else
+                # expected for an interacting H: the best state of the higher sector is usually not the lowest state
+                # of its own mean-field Hamiltonian in that sector, so it cannot be built
+                @warn "The best state of the $(parity_opt == 0 ? "even" : "odd") parity sector is not the lowest state of its mean-field Hamiltonian in this sector. The returned state is this lowest state. Its energy is $ΔE above the optimum $E_opt of the sector."
+            end
         end
-    end
 
-    # 5. Build the Gaussian state. It is the state checked above, so its energy is E_lowest_state.
-    GS = GaussianState(H_BdG_func, N; η, parity_sector=parity_opt)
-    return GS, E_lowest_state
+        # 5. Build the Gaussian state. It is the state checked above, so its energy is E_lowest_state.
+        push!(states, GaussianState(H_BdG_func, N; η, parity_sector=parity_opt))
+        push!(energies, E_lowest_state)
+    end
+    return return_all_symmetry_broken_states ? (states, energies) : (only(states), only(energies))
 end
 
 """
