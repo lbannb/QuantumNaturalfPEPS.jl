@@ -8,23 +8,34 @@ using Test
     Gutzwiller-projected parton state: the projection itself and its direct sampling.
 
     The state. Every spin 1/2 is written with two fermions (partons), up and down, on its site. The parent state is a
-    Slater determinant of N partons on N sites. The Gutzwiller projection keeps the configurations with exactly one
-    parton on every site: an up parton is a spin up (0), a down parton a spin down (1) (using the convention from the PEPS implementation). 
+    Gaussian state of these partons: the ground state of a Hamiltonian that is quadratic in them. The Gutzwiller
+    projection keeps the configurations with exactly one parton on every site: an up parton is a spin up (0), a down
+    parton a spin down (1) (using the convention from the PEPS implementation).
     A site that is empty or doubly occupied is no spin, so such configurations are not part of the projected state.
 
-    The parent used here. The partons hop between the neighbours of the triangular lattice, with the flux 0 and π
-    through its two kinds of triangles (the parent of test_Heisenberg_model.jl). It is chosen for two reasons: it has
-    a gap at half filling on all lattices used here, and on these open lattices it is far from one parton per site
-    (0.64 to 1.36 partons on the 4×4 lattice). Plain hopping between the neighbours of a square lattice would not do:
-    particle-hole symmetry gives it exactly one parton on every site, so the tilt below would have nothing to do, and
-    it has no gap on larger lattices.
+    The two parents used here. Both come from the same function `build_parton_H_BdG`, and every test runs for both.
+    1. Hopping only. The partons hop between the neighbours of the triangular lattice, with the flux 0 and π
+       through its two kinds of triangles (the parent of test_Heisenberg_model.jl). The ground state is a Slater
+       determinant of N partons on N sites. It is chosen for two reasons: it has a gap at half filling on all
+       lattices used here, and on these open lattices it is far from one parton per site (0.64 to 1.36 partons on
+       the 4×4 lattice). Plain hopping between the neighbours of a square lattice would not do: particle-hole
+       symmetry gives it exactly one parton on every site, so the tilt below would have nothing to do, and it has
+       no gap on larger lattices.
+    2. Hopping + pairing. The same hopping, and in addition a singlet pair of partons on every bond in the x and in
+       the y direction, with opposite signs (±0.5 in units of the hopping). The ground state is then no Slater
+       determinant: the number of partons is not fixed (on the 2×4 lattice only 75 % of its weight has N partons).
+       It keeps a gap on all lattices used here, and it is also far from one parton per site (0.80 to 1.33 partons
+       on the 4×4 lattice).
+    The first parent is the second one with a mask on the pairing block of the Hamiltonian (`pairing=false`), which
+    sets this block to zero.
 
-    The same parent with a staggered field. This parent has as many up as down partons, so it does not mix up and
+    Both parents with a staggered field. Both parents have as many up as down partons, so they do not mix up and
     down. Some tests add a field in the y direction of the spin with alternating sign from site to site
     (`staggered_field`, in units of the hopping). It turns up into down partons on every site. Then the amplitudes
     are complex, the terms of the sampler that couple up and down are not zero, and the projected state has weight
-    in all sectors of Sz, so that fixing Nup really removes something. GaussianState accepts only parents that
-    conserve Sz, so with the field the state is built from the occupied orbitals directly.
+    in all sectors of Sz, so that fixing Nup really removes something. Without pairing and with the field the state
+    is built from the occupied orbitals directly, so that this way to build it is tested as well. All other states
+    are built from a GaussianState.
     With the field and a fixed Nup the proposal is weak (effective share 0.65 on 4×4 and 0.33 on 8×8): the sampler
     only excludes the spins that can no longer reach the sector, it does not steer towards it. This is a known
     limit and no test here uses that combination for the sampling.
@@ -36,7 +47,8 @@ using Test
     1. The static tilt. Every parton configuration is weighted with ∏_l z_l^(n_l / 2): a fugacity z_l > 0 per site
        and n_l partons on the site l. On the configurations that survive the projection n_l = 1 on every site, so
        they all get the same factor and the projected state does not change. The parent does change, and the z_l
-       are chosen such that it has one parton per site on average. The sampler draws from this tilted parent.
+       are chosen such that it has one parton per site on average. The tilted parent is again a Gaussian state.
+       The sampler draws from it.
        (A fugacity as in the Gutzwiller projector of doped states. There it is part of the state. Here, with
        exactly one parton per site, it is a freedom that only the sampling uses.)
     2. The probability for the sites not drawn yet is estimated in closed form from the parent, from single sites
@@ -49,24 +61,44 @@ using Test
 
     which is 1 if the sampler draws exactly from the state.
 
-    What is tested:
+    What is tested, each for both parents ("hopping only" and "hopping + pairing"):
     1. Amplitude and probability, 2×4 lattice, exact, with the staggered field. The parent is built in the Fock
-       space of its 16 parton modes by applying the creation operators of its orbitals, without the determinant
-       formula of the package. For all 256 spin configurations get_amplitude is the amplitude of the parent on the
-       configuration with one parton per site, and get_prob is its square. The parent has 97.5 % of its weight on
-       configurations with an empty or doubly occupied site; the weights of the projected state add up to exactly
-       the rest. A third of that rest lies outside Sz = 0: with Nup fixed these amplitudes are zero and the others
-       are unchanged.
+       space of its 16 parton modes from the eigenvectors of its Hamiltonian, without the determinant and Pfaffian
+       formulas of the package. For all 256 spin configurations get_amplitude is the amplitude of the parent on the
+       configuration with one parton per site, up to the phase of the parent, which is free, and get_prob is its
+       square. The parent has 97.5 % of its weight on configurations with an empty or doubly occupied site; the
+       weights of the projected state add up to exactly the rest. A third of that rest lies outside Sz = 0: with
+       Nup fixed these amplitudes are zero and the others are unchanged.
     2. Static tilt, 4×4 lattice, exact, with the staggered field. The parent is far from one parton per site, the
-       tilted parent has exactly one, and the amplitudes of all 65 536 configurations change by one common factor:
-       the projected state is the same.
+       tilted parent from which the state draws has exactly one, and the weights of all 65 536 configurations
+       change by one common factor: the projected state is the same.
     3. Proposal of the sampler, 4×4 lattice, exact. All configurations are pushed through the sampler: the 12 870
        with Sz = 0 for the parent without the field and Nup fixed, and all 65 536 for the parent with the field and
        no fixed Nup. Their probabilities q sum to 1, every configuration of the state can be drawn (otherwise the
        importance weights would be biased), and the effective share is above 0.95.
     4. The sampler of the package (get_sample) reports exactly this probability q for the samples it draws.
-    5. Larger lattice, 8×8, sampled. The effective share stays high: 0.90 (about 0.10 without tilt and pairs). It
-       still falls with the lattice size (about 0.66 on 12×12), so this is a check of this size, not of all sizes.
+    5. Larger lattice, 8×8, sampled. The effective share stays high: 0.90 for hopping only (about 0.10 without tilt
+       and pairs). It still falls with the lattice size (about 0.66 on 12×12), so this is a check of this size, not
+       of all sizes.
+    The effective shares with pairing are not measured yet. The tests ask for the same bounds as for hopping only.
+    6. Gauge rotation, 4×4 lattice with the staggered field, exact, and 8×8 lattice with 50 configurations. The
+       partons of every site are rotated with an angle θ, which is π/4 and π/8 in turn from site to site:
+       f_↑ -> cos θ f_↑ + i sin θ f†_↓ and f_↓ -> cos θ f_↓ - i sin θ f†_↑. This mixes the empty and the doubly
+       occupied site and leaves a site with one parton as it is. A hopping t between the sites k and l becomes the
+       hopping t cos(θ_k + θ_l) and a singlet pair with the amplitude i t sin(θ_k + θ_l), which is tested first.
+       So the rotated parent is another state, with pairing also if the parent has none, but its projection is the
+       same state: the amplitudes agree up to one common phase, and the log-derivatives agree up to a part that
+       is the same for all configurations. For hopping only this compares the parent without pairing with a
+       parent with pairing.
+    7. Log-derivatives, 2×4 lattice, with the staggered field. The log-derivative of the amplitude with respect to
+       every parameter, the hoppings and the pair amplitudes, is compared with the exact one. The exact one comes
+       from first-order perturbation theory in the Fock space of the 16 parton modes: a change of the Hamiltonian
+       creates two quasiparticles on top of the parent. No finite difference is used. Only differences between
+       two configurations are compared: the phase and the norm of the state are free and can change with the
+       parameters, which adds the same number to the log-derivatives of all configurations.
+    8. Pair amplitudes that are zero, 2×4 lattice. A small pair amplitude adds or removes two partons, and such a
+       state has no weight at one parton per site. So the amplitudes change only in second order, and the
+       log-derivatives with respect to these pair amplitudes are zero.
 =#
 
 Random.seed!(1234)
@@ -79,19 +111,41 @@ function get_flux_sign(bond)
     return (-1.0)^(x + 1) # displacement (1, 1)
 end
 
-# Hopping Hamiltonian of the partons as BdG matrix [T 0; 0 -Tᵀ]: mode 2k-1 is the up and mode 2k the down parton of the
-# site k. `staggered_field` adds the field ±staggered_field in the y direction of the spin, with alternating sign from
-# site to site: the term ±staggered_field σ_y between the up and the down parton of each site.
-function build_parton_hopping_H_BdG(η, Lx, Ly; staggered_field=0.0)
+# the amplitude of the singlet pair of partons on a bond, in units of the hopping: opposite signs on the bonds in the x
+# and in the y direction, no pairs on the diagonal bonds
+function get_pair_amplitude(bond)
+    bond.displacement == (1, 0) && return 0.5
+    bond.displacement == (0, 1) && return -0.5
+    return 0.0 # displacement (1, 1)
+end
+
+# Hamiltonian of the partons as BdG matrix [T D; D† -Tᵀ]: H = 1/2 Ψ† H_BdG Ψ with Ψ = (f_1, ..., f_2N, f†_1, ..., f†_2N).
+# Mode 2k-1 is the up and mode 2k the down parton of the site k.
+# `η` holds one hopping per bond and after them one pair amplitude per bond.
+# T is the hopping. D is the pairing: a bond between the sites k and l with the pair amplitude Δ adds the singlet pair
+# Δ (f†_k↑ f†_l↓ - f†_k↓ f†_l↑) + h.c.
+# `pairing=false` is a mask on the pairing block: it sets D to zero, which leaves the hopping Hamiltonian [T 0; 0 -Tᵀ].
+# `staggered_field` adds the field ±staggered_field in the y direction of the spin, with alternating sign from site to
+# site: the term ±staggered_field σ_y between the up and the down parton of each site.
+function build_parton_H_BdG(η, Lx, Ly; pairing=true, staggered_field=0.0)
     n_modes = 2 * Lx * Ly
-    T = zeros(staggered_field == 0 ? eltype(η) : complex(eltype(η)), n_modes, n_modes)
-    for (bond, hopping) in zip(QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1), η)
+    bonds = QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)
+    hoppings, pair_amplitudes = η[1:length(bonds)], η[length(bonds)+1:end]
+    element_type = staggered_field == 0 ? eltype(η) : complex(eltype(η))
+    T = zeros(element_type, n_modes, n_modes)
+    D = zeros(element_type, n_modes, n_modes)
+    for (bond, hopping, pair_amplitude) in zip(bonds, hoppings, pair_amplitudes)
         k = QuantumNaturalfPEPS.col_major_site(bond.source..., Lx)
         l = QuantumNaturalfPEPS.col_major_site(bond.target..., Lx)
         for flavour in 1:2 # up and down
             T[2 * (k - 1) + flavour, 2 * (l - 1) + flavour] = hopping
             T[2 * (l - 1) + flavour, 2 * (k - 1) + flavour] = conj(hopping)
         end
+        # 1/2 Σ_ab D[a, b] f†_a f†_b with D[a, b] = -D[b, a] gives the two terms of the singlet pair
+        D[2k - 1, 2l] = pair_amplitude
+        D[2l, 2k - 1] = -pair_amplitude
+        D[2k, 2l - 1] = -pair_amplitude
+        D[2l - 1, 2k] = pair_amplitude
     end
     if staggered_field != 0
         for x in 1:Lx, y in 1:Ly
@@ -100,23 +154,36 @@ function build_parton_hopping_H_BdG(η, Lx, Ly; staggered_field=0.0)
             T[2k, 2k - 1] = conj(T[2k - 1, 2k])
         end
     end
-    return Hermitian([T zero(T); zero(T) -transpose(T)])
+    pairing || fill!(D, 0) # the mask on the pairing block
+    return Hermitian([T D; D' -transpose(T)])
 end
 
-# The Gutzwiller-projected parton state. `Nup` fixes the number of up spins (Sz = 0 by default, `nothing` for no
-# restriction). `staggered_field` adds the field that mixes up and down partons.
-function get_projected_parton_state(Lx, Ly; Nup=(Lx * Ly) ÷ 2, staggered_field=0.0)
+# The Hamiltonian of the parent as function of its parameters and of the number of its modes, as a GaussianState takes
+# it, and the parameters η: the hopping and the pair amplitude of every bond.
+function get_parton_hamiltonian(Lx, Ly; pairing, staggered_field=0.0)
+    bonds = QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)
+    η = vcat([get_flux_sign(bond) for bond in bonds], [get_pair_amplitude(bond) for bond in bonds])
+    return (η, _) -> build_parton_H_BdG(η, Lx, Ly; pairing, staggered_field), η
+end
+
+# The Gutzwiller-projected parton state. `pairing` chooses the parent: hopping only (false) or hopping + pairing (true).
+# `Nup` fixes the number of up spins (Sz = 0 by default, `nothing` for no restriction). `staggered_field` adds the field
+# that mixes up and down partons.
+function get_projected_parton_state(Lx, Ly; pairing, Nup=(Lx * Ly) ÷ 2, staggered_field=0.0)
     N = Lx * Ly
-    η = [get_flux_sign(bond) for bond in QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)]
-    if staggered_field == 0
-        GS = QuantumNaturalfPEPS.GaussianState((η, _) -> build_parton_hopping_H_BdG(η, Lx, Ly), 2N; η, n_flavours=2)
-        return QuantumNaturalfPEPS.gutzwiller_project(GS; Nup)
+    H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+    if !pairing && staggered_field != 0
+        # Without pairing the parent is given by its occupied orbitals alone: the lowest N levels of the hopping matrix
+        # T are filled. This case builds the state from these orbitals.
+        T = Hermitian(Matrix(H_BdG_func(η, 2N))[1:2N, 1:2N])
+        occupied_orbitals = eigen(T).vectors[:, 1:N]
+        return QuantumNaturalfPEPS.gutzwiller_project(occupied_orbitals; Nup)
     end
-    # GaussianState accepts only parents that conserve Sz. With the field the lowest N levels of the hopping matrix T
-    # are filled here, and the state is built from these orbitals.
-    T = Hermitian(Matrix(build_parton_hopping_H_BdG(η, Lx, Ly; staggered_field))[1:2N, 1:2N])
-    occupied_orbitals = eigen(T).vectors[:, 1:N]
-    return QuantumNaturalfPEPS.gutzwiller_project(occupied_orbitals; Nup)
+    # A GaussianState that is told that its modes are up and down partons (n_flavours=2) accepts only parents that
+    # conserve Sz. The field does not conserve Sz.
+    n_flavours = staggered_field == 0 ? 2 : 1
+    GS = QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, n_flavours)
+    return QuantumNaturalfPEPS.gutzwiller_project(GS; Nup)
 end
 
 #=
@@ -125,33 +192,117 @@ end
     for f†_a f†_b ... |0> with the occupied modes a < b < ... in rising order.
 =#
 
-# apply the creation operator Σ_m orbital[m] f†_m to a vector of the Fock space
-function create_parton(orbital, fock_state)
-    created = zero(fock_state)
+# apply the operator Σ_m (creation[m] f†_m + annihilation[m] f_m) to a vector of the Fock space
+function apply_parton_operator(creation, annihilation, fock_state)
+    result = zero(fock_state)
     for occupied_modes in 0:length(fock_state)-1
         fock_state[occupied_modes + 1] == 0 && continue
-        for (mode, coefficient) in enumerate(orbital)
-            (occupied_modes >> (mode - 1)) & 1 == 1 && continue # the mode is occupied already
-            # f†_mode has to pass the creation operators of the occupied modes before it: one sign for each
+        for mode in eachindex(creation)
+            # f†_mode and f_mode have to pass the creation operators of the occupied modes before it: one sign for each
             sign = (-1)^count_ones(occupied_modes & ((1 << (mode - 1)) - 1))
-            created[(occupied_modes | (1 << (mode - 1))) + 1] += sign * coefficient * fock_state[occupied_modes + 1]
+            if (occupied_modes >> (mode - 1)) & 1 == 0 # the mode is empty: f†_mode fills it
+                result[(occupied_modes | (1 << (mode - 1))) + 1] += sign * creation[mode] * fock_state[occupied_modes + 1]
+            else # the mode is occupied: f_mode empties it
+                result[(occupied_modes & ~(1 << (mode - 1))) + 1] += sign * annihilation[mode] * fock_state[occupied_modes + 1]
+            end
         end
     end
-    return created
+    return result
 end
 
-# the Slater determinant c†_1 c†_2 ... c†_N |0> of the orbitals (the columns of `occupied_orbitals`)
-function get_parent_fock_state(occupied_orbitals)
-    fock_state = zeros(ComplexF64, 2^size(occupied_orbitals, 1))
-    fock_state[1] = 1 # the vacuum
-    for orbital in reverse(collect(eachcol(occupied_orbitals))) # the last creation operator acts first
-        fock_state = create_parton(orbital, fock_state)
+# The ground state of the BdG Hamiltonian H = 1/2 Ψ† H_BdG Ψ in the Fock space of its modes, normalized.
+# An eigenvector (u, v) of H_BdG with the energy E gives the operator γ† = Σ_m (u[m] f†_m + v[m] f_m), which changes the
+# energy of a state by E. Half of the levels have E < 0. Their operators lower the energy, anticommute with each other
+# and give zero when applied twice. So the product of all of them, applied to any state, leaves a state that none of
+# them can lower any further: the ground state, times the overlap of the start vector with the state of the highest
+# energy.
+# Without pairing these operators create the partons of the filled orbitals and remove those of the empty orbitals:
+# the ground state is the Slater determinant of the filled orbitals.
+#
+# The start vector and the parity. Every operator changes the number of partons by one, so it maps even onto odd
+# numbers of partons and back. The number of operators is even, so the result has the parity of the part of the start
+# vector that survives. The ground state has one of the two parities, and a start vector of the other parity alone
+# gives zero: after dividing by its norm, only rounding noise would be left. The random start vector has a part of
+# both parities, so it does not matter which parity the ground state has. Two checks make sure of the result:
+# 1. no operator may remove (almost) all of the vector, and
+# 2. none of the operators can lower the result any further, which only holds for the ground state.
+function get_parent_fock_state(H_BdG)
+    n_modes = size(H_BdG, 1) ÷ 2
+    spectrum = eigen(Hermitian(Matrix(H_BdG)))
+    lowering_operators = [(spectrum.vectors[1:n_modes, level], spectrum.vectors[n_modes+1:end, level]) for level in 1:n_modes] # the levels with E < 0
+
+    fock_state = randn(ComplexF64, 2^n_modes)
+    fock_state ./= norm(fock_state)
+    for (creation, annihilation) in lowering_operators
+        fock_state = apply_parton_operator(creation, annihilation, fock_state)
+        norm(fock_state) > 1e-6 || error("the start vector has no overlap with the state of the highest energy")
+        fock_state ./= norm(fock_state)
     end
+
+    largest_remainder = maximum(norm(apply_parton_operator(creation, annihilation, fock_state)) for (creation, annihilation) in lowering_operators)
+    largest_remainder < 1e-10 || error("the vector is not the ground state: an operator lowers it further, with norm $largest_remainder")
     return fock_state
 end
 
 # index in the Fock space of the configuration with one parton per site: an up parton for the spin 0, a down parton for the spin 1
 get_fock_index(spin_configuration) = sum(1 << (2 * (site - 1) + spin) for (site, spin) in enumerate(spin_configuration)) + 1
+
+#=
+    The tilted parent, from which the state draws.
+    `covariance_matrix` of the state is its covariance matrix in the Majorana basis, in the convention of `Γ` of a
+    GaussianState: the mode m has the Majorana modes 2m-1 and 2m, and Γ[2m-1, 2m] = 1/2 - n_m with the mean number
+    n_m of partons in the mode.
+=#
+
+# mean number of partons on every site in the ground state of the BdG Hamiltonian: the mode m holds Σ |u[m]|^2 partons,
+# summed over the eigenvectors (u, v) with E < 0
+function get_partons_per_site(H_BdG)
+    n_modes = size(H_BdG, 1) ÷ 2
+    negative_levels = eigen(Hermitian(Matrix(H_BdG))).vectors[:, 1:n_modes]
+    partons_per_mode = vec(sum(abs2, negative_levels[1:n_modes, :]; dims=2))
+    return partons_per_mode[1:2:end] .+ partons_per_mode[2:2:end] # the up and the down parton of every site
+end
+
+"""
+    get_partons_per_site_from_covariance(covariance_matrix)
+
+Mean number of partons on every site in the Gaussian state with this covariance matrix.
+
+Every mode `m` with the operators `f_m`, `f†_m` has two Majorana modes,
+
+    γ_{2m-1} = f_m + f†_m,    γ_{2m} = -i (f_m - f†_m),
+
+which is `f_m = (γ_{2m-1} + i γ_{2m}) / 2`. The entry of the covariance matrix between these two is
+
+    Γ[2m-1, 2m] = -(i/2) ⟨γ_{2m-1} γ_{2m}⟩.
+
+The product of the two Majorana modes is, with `f_m f_m = f†_m f†_m = 0` and `f_m f†_m = 1 - f†_m f_m`,
+
+    γ_{2m-1} γ_{2m} = -i (f_m + f†_m) (f_m - f†_m) = -i (f†_m f_m - f_m f†_m) = -i (2 n_m - 1),
+
+with the number `n_m = f†_m f_m` of partons in the mode. So
+
+    Γ[2m-1, 2m] = -(i/2) (-i) (2 ⟨n_m⟩ - 1) = 1/2 - ⟨n_m⟩,    or    ⟨n_m⟩ = 1/2 - Γ[2m-1, 2m].
+
+The site `l` has the modes `2l-1` (up) and `2l` (down), whose Majorana modes are `4l-3, 4l-2` and `4l-1, 4l`. Their
+sum gives the partons on the site: `1 - Γ[4l-3, 4l-2] - Γ[4l-1, 4l]`.
+"""
+get_partons_per_site_from_covariance(covariance_matrix) =
+    [1 - covariance_matrix[4l-3, 4l-2] - covariance_matrix[4l-1, 4l] for l in 1:size(covariance_matrix, 1)÷4]
+
+# Weight of the configuration with one parton per site in the Gaussian state with this covariance matrix:
+# sqrt|det(Γ + M / 2)|, where M has the block [0 s; -s 0] for every mode, with s = -1 for an occupied and s = +1 for an
+# empty mode (the formula of get_prob of a GaussianState).
+function get_weight_from_covariance(covariance_matrix, spin_configuration)
+    M = zero(covariance_matrix)
+    for (site, spin) in enumerate(spin_configuration), flavour in 0:1 # the up (0) and the down (1) parton of the site
+        mode = 2 * (site - 1) + flavour + 1
+        s = flavour == spin ? -1 : 1
+        M[2mode - 1, 2mode] = s
+        M[2mode, 2mode - 1] = -s
+    end
+    return sqrt(abs(det(covariance_matrix + M / 2)))
+end
 
 #=
     The proposal of the direct sampling.
@@ -169,7 +320,7 @@ end
 
 # log of the probability q with which the sampler draws the configuration (given in the sampling order)
 function get_log_proposal(state, order, configuration)
-    cache = QuantumNaturalfPEPS.ProjectedGaussianSchurCache(state; order)
+    cache = QuantumNaturalfPEPS._direct_sampling_cache(state, order)
     log_proposal = 0.0
     for spin in configuration
         probabilities = QuantumNaturalfPEPS.projected_conditional_probabilities(cache)
@@ -195,21 +346,158 @@ function draw_configuration(state, Lx, Ly)
     return S, logpc
 end
 
+#=
+    A gauge rotation of the partons, and the log-derivatives.
+=#
+
+# The Gutzwiller-projected state of the ground state of a parton Hamiltonian with the parameters η, from a
+# GaussianState. No conservation of Sz is asked for (n_flavours=1).
+get_projected_state(H_BdG_func, η, N; Nup=nothing) =
+    QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, n_flavours=1); Nup)
+
+# An SU(2) gauge rotation of the partons with one angle θ per site,
+#     f_↑ -> cos θ f_↑ + i sin θ f†_↓,    f_↓ -> cos θ f_↓ - i sin θ f†_↑,
+# as the matrix B that acts on Ψ = (f_1, ..., f_2N, f†_1, ..., f†_2N). It mixes the empty and the doubly occupied site
+# and leaves a site with one parton as it is.
+function get_gauge_rotation(angles)
+    n_modes = 2 * length(angles)
+    B = zeros(ComplexF64, 2n_modes, 2n_modes)
+    for (site, angle) in enumerate(angles)
+        up, down = 2site - 1, 2site # the modes of the site; n_modes + mode is the row of f†_mode
+        B[up, up] = B[down, down] = B[n_modes + up, n_modes + up] = B[n_modes + down, n_modes + down] = cos(angle)
+        B[up, n_modes + down] = im * sin(angle)
+        B[down, n_modes + up] = -im * sin(angle)
+        B[n_modes + up, down] = -im * sin(angle) # the adjoint of the row of f_↑
+        B[n_modes + down, up] = im * sin(angle)  # the adjoint of the row of f_↓
+    end
+    return B
+end
+
+# The angles of the gauge rotation used here: π/4 and π/8 in turn from site to site, so that the rotation is not the
+# same on all sites.
+get_gauge_angles(N) = [isodd(site) ? π / 4 : π / 8 for site in 1:N]
+
+# the Hamiltonian of the rotated partons: Ψ† H_BdG Ψ with Ψ -> B Ψ is Ψ† (B† H_BdG B) Ψ
+get_rotated_hamiltonian(H_BdG_func, B) = (η, n_modes) -> Hermitian(B' * Matrix(H_BdG_func(η, n_modes)) * B)
+
+# the log-derivatives ∂ log(amplitude) / ∂η_i of the amplitude of a spin configuration (a vector over the sites), from
+# get_Ok, which the optimization uses
+function get_log_gradient(state, configuration, Lx, Ly)
+    Ok = zeros(ComplexF64, length(QuantumNaturalfPEPS.Parameters(state)))
+    QuantumNaturalfPEPS.get_Ok(state, reshape(configuration, Lx, Ly), Ok)
+    return Ok
+end
+
+"""
+    get_exact_log_gradients(H_BdG_func, η, configurations)
+
+The log-derivatives `∂ log(amplitude) / ∂η_i` of the amplitudes of the spin configurations in the ground state of the
+parton Hamiltonian, exact, from first-order perturbation theory in the Fock space. They come without the formulas of
+the package. Returns a matrix with one row per configuration and one column per parameter.
+
+The Hamiltonian is `H = 1/2 Ψ† H_BdG Ψ`. An eigenvector `(u, v)` of `H_BdG` with the energy `E_k > 0` gives the operator
+
+    a†_k = Σ_m (u[m] f†_m + v[m] f_m),
+
+which creates a quasiparticle with this energy: `H = Σ_k E_k a†_k a_k` plus a number, and the ground state `|ψ⟩` has
+no quasiparticle. The partner `(conj(v), conj(u))` of the eigenvector has the energy `-E_k` and gives `a_k`.
+
+A change `dH_BdG` of the matrix changes the Hamiltonian by `1/2 Ψ† dH_BdG Ψ`. Written in the quasiparticles, and
+applied to the ground state, this gives the ground state times a number and the states with two quasiparticles,
+
+    Σ_{k<l} C[k, l] a†_k a†_l |ψ⟩,    C[k, l] = (u_k, v_k)† dH_BdG (conj(v_l), conj(u_l)).
+
+A state with the quasiparticles k and l lies `E_k + E_l` above the ground state. So in first order
+
+    |dψ⟩ = - Σ_{k<l} C[k, l] / (E_k + E_l) a†_k a†_l |ψ⟩,
+
+and the log-derivative of the amplitude of the configuration S is `⟨S|dψ⟩ / ⟨S|ψ⟩`. This fixes the phase and the norm
+of the state such that `⟨ψ|dψ⟩ = 0`. Another choice adds the same number for all configurations.
+
+The parameters are real, and the Hamiltonian is linear in them apart from a part without parameters. So `dH_BdG` for
+the parameter `η_i` is `H_BdG(e_i) - H_BdG(0)`, with `e_i` one in the entry i and zero elsewhere.
+"""
+function get_exact_log_gradients(H_BdG_func, η, configurations)
+    n_modes = 2 * length(first(configurations))
+    H_BdG = Matrix(H_BdG_func(η, n_modes))
+    spectrum = eigen(Hermitian(H_BdG))
+    energies = spectrum.values[n_modes+1:end] # the levels with E > 0
+    quasiparticles = spectrum.vectors[:, n_modes+1:end] # their eigenvectors (u, v) as columns
+    partners = vcat(conj.(quasiparticles[n_modes+1:end, :]), conj.(quasiparticles[1:n_modes, :])) # (conj(v), conj(u))
+    create_quasiparticle(k, fock_state) = apply_parton_operator(quasiparticles[1:n_modes, k], quasiparticles[n_modes+1:end, k], fock_state)
+
+    ground_state = get_parent_fock_state(H_BdG)
+    fock_indices = [get_fock_index(configuration) for configuration in configurations]
+    amplitudes = ground_state[fock_indices]
+    # ⟨S| a†_k a†_l |ψ⟩ for all configurations S and all pairs k < l
+    one_quasiparticle = [create_quasiparticle(l, ground_state) for l in 1:n_modes]
+    two_quasiparticles = Dict((k, l) => create_quasiparticle(k, one_quasiparticle[l])[fock_indices] for l in 1:n_modes for k in 1:l-1)
+
+    log_gradients = zeros(ComplexF64, length(configurations), length(η))
+    H_BdG_without_parameters = Matrix(H_BdG_func(zero(η), n_modes))
+    for i in eachindex(η)
+        unit_parameter = zero(η)
+        unit_parameter[i] = 1
+        dH_BdG = Matrix(H_BdG_func(unit_parameter, n_modes)) .- H_BdG_without_parameters
+        C = quasiparticles' * dH_BdG * partners
+        for l in 1:n_modes, k in 1:l-1
+            log_gradients[:, i] .-= C[k, l] / (energies[k] + energies[l]) .* two_quasiparticles[(k, l)] ./ amplitudes
+        end
+    end
+    return log_gradients
+end
+
+# The largest difference between the log-derivatives of two states, over the given configurations and all parameters.
+# The log-derivatives are taken relative to those of the configuration `reference`: a part that is the same for all
+# configurations comes from the phase and the norm of the state, which are free.
+function get_largest_gradient_deviation(state_1, state_2, configurations, reference, Lx, Ly)
+    relative_gradient(state, configuration) = get_log_gradient(state, configuration, Lx, Ly) .- get_log_gradient(state, reference, Lx, Ly)
+    return maximum(maximum(abs, relative_gradient(state_1, configuration) .- relative_gradient(state_2, configuration)) for configuration in configurations)
+end
+
+# every test runs for both parents
+parents = (
+    (name="hopping only", pairing=false),
+    (name="hopping + pairing", pairing=true),
+)
+
 @testset "Gutzwiller projected state sampling" begin
-    @testset "Amplitude and probability against the parton Fock space (2x4, exact)" begin
+    @testset "Amplitude and probability against the parton Fock space (2x4, exact) ($(parent.name))" for parent in parents
+        (; pairing) = parent
         Lx, Ly = 2, 4
         N = Lx * Ly
         staggered_field = 0.5 # in units of the hopping
-        state = get_projected_parton_state(Lx, Ly; Nup=nothing, staggered_field)
-        parent = get_parent_fock_state(state.occupied_orbitals)
-        @test isapprox(sum(abs2, parent), 1; atol=1e-12)
+        state = get_projected_parton_state(Lx, Ly; pairing, Nup=nothing, staggered_field)
+
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+        H_BdG = Matrix(H_BdG_func(η, 2N))
+        pairing_block = H_BdG[1:2N, 2N+1:end]
+        @test pairing_block == -transpose(pairing_block) # a pairing block is antisymmetric
+        @test iszero(pairing_block) == !pairing # the mask
+
+        # The parent. Without pairing it is a Slater determinant with exactly N partons. With pairing the number of
+        # partons is not fixed: 75 % of the weight has N partons.
+        parent_fock_state = get_parent_fock_state(H_BdG)
+        parton_numbers = [count_ones(occupied_modes) for occupied_modes in 0:2^(2N)-1]
+        weight_N_partons = sum(abs2, parent_fock_state[parton_numbers .== N])
+        if pairing
+            @test 0.5 < weight_N_partons < 0.9
+        else
+            @test isapprox(weight_N_partons, 1; atol=1e-12)
+        end
+        # The parent has the parity of N partons. With the other parity it would have no weight at one parton per site,
+        # and the projected state would be zero.
+        @test isapprox(sum(abs2, parent_fock_state[isodd.(parton_numbers) .== isodd(N)]), 1; atol=1e-12)
 
         # all spin configurations, as vectors over the sites (0 = up, 1 = down)
         configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1]
-        amplitudes_exact = [parent[get_fock_index(configuration)] for configuration in configurations]
+        amplitudes_exact = [parent_fock_state[get_fock_index(configuration)] for configuration in configurations]
 
+        # The phase of the ground state of a Hamiltonian is free: the amplitudes agree up to one common phase.
         amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
-        @test maximum(abs, amplitudes .- amplitudes_exact) < 1e-12
+        common_phase = amplitudes[argmax(abs.(amplitudes_exact))] / amplitudes_exact[argmax(abs.(amplitudes_exact))]
+        @test isapprox(abs(common_phase), 1; atol=1e-12)
+        @test maximum(abs, amplitudes .- common_phase .* amplitudes_exact) < 1e-12
 
         probabilities = [QuantumNaturalfPEPS.get_prob(state, configuration) for configuration in configurations]
         @test maximum(abs, probabilities .- abs2.(amplitudes_exact)) < 1e-12
@@ -220,39 +508,37 @@ end
 
         # Fixing Nup. With Nup fixed these amplitudes are zero, and the amplitudes inside the sector are unchanged.
         in_sector = [sum(configuration) == N ÷ 2 for configuration in configurations]
-        state_with_Nup = get_projected_parton_state(Lx, Ly; staggered_field)
+        state_with_Nup = get_projected_parton_state(Lx, Ly; pairing, staggered_field)
         amplitudes_with_Nup = [QuantumNaturalfPEPS.get_amplitude(state_with_Nup, configuration) for configuration in configurations]
         @test all(iszero, amplitudes_with_Nup[.!in_sector])
-        @test maximum(abs, amplitudes_with_Nup[in_sector] .- amplitudes_exact[in_sector]) < 1e-12
+        @test maximum(abs, amplitudes_with_Nup[in_sector] .- common_phase .* amplitudes_exact[in_sector]) < 1e-12
     end
 
-    @testset "Static tilt of the parent state only differs by a coomon factor (4x4, exact)" begin
+    @testset "Static tilt of the parent state only differs by a common factor (4x4, exact) ($(parent.name))" for parent in parents
+        (; pairing) = parent
         Lx, Ly = 4, 4
         N = Lx * Ly
         staggered_field = 0.5 # in units of the hopping
-        state = get_projected_parton_state(Lx, Ly; Nup=nothing, staggered_field)
-        orbitals = state.occupied_orbitals
-        tilted_orbitals = QuantumNaturalfPEPS.static_tilt(orbitals)
-        get_partons_per_site(orbitals) = [sum(abs2, orbitals[2l-1:2l, :]) for l in 1:N]
+        state = get_projected_parton_state(Lx, Ly; pairing, Nup=nothing, staggered_field)
 
-        # the parent is far from one parton per site (0.71 to 1.29 partons). The tilted parent has exactly one.
-        @test maximum(abs, get_partons_per_site(orbitals) .- 1) > 0.2
-        @test maximum(abs, get_partons_per_site(tilted_orbitals) .- 1) < 1e-8
-        @test tilted_orbitals' * tilted_orbitals ≈ I # new modes obey CAR
+        # the parent is far from one parton per site (0.71 to 1.29 partons for hopping only, 0.84 to 1.27 with pairing)
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+        @test maximum(abs, get_partons_per_site(H_BdG_func(η, 2N)) .- 1) > 0.2
 
-        # the state draws from the tilted parent
-        # correlation_matrix[a, b] = <f†_a f_b>
-        partons_per_site_sampling = [real(state.correlation_matrix[2l-1, 2l-1] + state.correlation_matrix[2l, 2l]) for l in 1:N]
-        @test maximum(abs, partons_per_site_sampling .- 1) < 1e-8 # the sampler draws from the tilted parent, so it has one parton per site on average
+        # The state draws from the tilted parent. It is a Gaussian state again, and it has exactly one parton per site.
+        @test maximum(abs, imag.(state.covariance_matrix)) < 1e-12
+        covariance_matrix = real.(state.covariance_matrix)
+        @test covariance_matrix ≈ -transpose(covariance_matrix)
+        @test (2 * covariance_matrix)^2 ≈ -I # the covariance matrix of a pure Gaussian state
+        @test maximum(abs, get_partons_per_site_from_covariance(covariance_matrix) .- 1) < 1e-8
 
-        # The projected state is the same: the amplitudes of all spin configurations change by one common factor.
-        # `tilted_state` is the projection of the tilted parent itself.
-        tilted_state = QuantumNaturalfPEPS.gutzwiller_project(tilted_orbitals; Nup=nothing)
+        # The projected state is the same: the weights of all spin configurations in the tilted parent and in the
+        # state differ by one common factor.
         configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # all spin configurations, as vectors over the sites
-        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
-        tilted_amplitudes = [QuantumNaturalfPEPS.get_amplitude(tilted_state, configuration) for configuration in configurations]
-        common_factor = tilted_amplitudes[argmax(abs.(amplitudes))] / amplitudes[argmax(abs.(amplitudes))]
-        @test maximum(abs, tilted_amplitudes .- common_factor .* amplitudes) < 1e-10 * maximum(abs, tilted_amplitudes)
+        probabilities = [QuantumNaturalfPEPS.get_prob(state, configuration) for configuration in configurations]
+        tilted_weights = [get_weight_from_covariance(covariance_matrix, configuration) for configuration in configurations]
+        common_factor = tilted_weights[argmax(probabilities)] / maximum(probabilities)
+        @test maximum(abs, tilted_weights .- common_factor .* probabilities) < 1e-10 * maximum(tilted_weights)
     end
 
     @testset "proposal of the direct sampling (4x4, exact)" begin
@@ -266,9 +552,10 @@ end
             (name="Sz = 0", staggered_field=0.0, Nup=N ÷ 2),
             (name="staggered field, all Sz", staggered_field=0.5, Nup=nothing),
         )
-        @testset "$(case.name)" for case in cases
+        @testset "$(case.name) ($(parent.name))" for case in cases, parent in parents
             (; staggered_field, Nup) = case
-            state = get_projected_parton_state(Lx, Ly; Nup, staggered_field)
+            (; pairing) = parent
+            state = get_projected_parton_state(Lx, Ly; pairing, Nup, staggered_field)
             configurations = isnothing(Nup) ? all_configurations : filter(configuration -> count(==(0), configuration) == Nup, all_configurations)
             target = [QuantumNaturalfPEPS.get_prob(state, get_configuration_by_site(configuration, order)) for configuration in configurations]
             proposal = [exp(get_log_proposal(state, order, configuration)) for configuration in configurations]
@@ -280,15 +567,16 @@ end
 
             drawn = proposal .> 0
             effective_share = sum(target[drawn])^2 / sum(target[drawn] .^ 2 ./ proposal[drawn])
-            # measured: 0.976 (Sz = 0) and 0.996 (staggered field, all Sz)
+            # measured for hopping only: 0.976 (Sz = 0) and 0.996 (staggered field, all Sz). Not measured yet with pairing.
             @test effective_share > 0.95
         end
     end
 
-    @testset "get_sample reports the probability of the proposal" begin
+    @testset "get_sample reports the probability of the proposal ($(parent.name))" for parent in parents
+        (; pairing) = parent
         Lx, Ly = 4, 4
         order = get_sampling_order(Lx, Ly)
-        state = get_projected_parton_state(Lx, Ly)
+        state = get_projected_parton_state(Lx, Ly; pairing)
         # a constant PEPS with bond dimension 1 has the same amplitude for all configurations: only the trial state is sampled
         constant_tensor(::Type{S}, incoming, outgoing) where {S<:Number} = ITensor(ones(S, dim.(incoming)..., dim.(outgoing)...), incoming..., outgoing...)
         peps = PEPS(ITensors.siteinds("S=1/2", Lx, Ly); bond_dim=1, tensor_init=constant_tensor)
@@ -300,10 +588,11 @@ end
         end
     end
 
-    @testset "effective share of the samples (8x8, sampled)" begin
+    @testset "effective share of the samples (8x8, sampled) ($(parent.name))" for parent in parents
+        (; pairing) = parent
         Lx, Ly = 8, 8
         nsamples = 2000
-        state = get_projected_parton_state(Lx, Ly)
+        state = get_projected_parton_state(Lx, Ly; pairing)
 
         # log of the importance weight P(S) / q(S) of every sample; vec(S) is the configuration as vector over the sites
         log_weights = map(1:nsamples) do _
@@ -313,6 +602,130 @@ end
         weights = exp.(log_weights .- maximum(log_weights))
         effective_share = sum(weights)^2 / sum(weights .^ 2) / nsamples
 
+        # measured for hopping only: 0.90. Not measured yet with pairing.
         @test effective_share > 0.85
+    end
+
+    @testset "A gauge rotation turns a hopping into a hopping and a pair amplitude (4x4)" begin
+        Lx, Ly = 4, 4
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=false)
+        angles = get_gauge_angles(N)
+        rotated_H_BdG = get_rotated_hamiltonian(H_BdG_func, get_gauge_rotation(angles))(η, 2N)
+
+        # The hopping t between the sites k and l becomes the hopping t cos(θ_k + θ_l) and the singlet pair with the
+        # amplitude i t sin(θ_k + θ_l): the rotated hopping Hamiltonian is the Hamiltonian with these parameters.
+        bonds = QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)
+        hoppings = η[1:length(bonds)]
+        angle_sums = [angles[QuantumNaturalfPEPS.col_major_site(bond.source..., Lx)] + angles[QuantumNaturalfPEPS.col_major_site(bond.target..., Lx)] for bond in bonds]
+        rotated_η = vcat(hoppings .* cos.(angle_sums), im .* hoppings .* sin.(angle_sums))
+        @test rotated_H_BdG ≈ build_parton_H_BdG(rotated_η, Lx, Ly)
+    end
+
+    @testset "A gauge rotation of the partons does not change the projected state (4x4, exact) ($(parent.name))" for parent in parents
+        (; pairing) = parent
+        Lx, Ly = 4, 4
+        N = Lx * Ly
+        staggered_field = 0.5 # in units of the hopping
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+        gauge_rotation = get_gauge_rotation(get_gauge_angles(N))
+        rotated_H_BdG_func = get_rotated_hamiltonian(H_BdG_func, gauge_rotation)
+
+        # the rotation keeps the anticommutators of the partons, and the rotated Hamiltonian is a BdG matrix again
+        @test gauge_rotation' * gauge_rotation ≈ I
+        rotated_H_BdG = Matrix(rotated_H_BdG_func(η, 2N))
+        @test rotated_H_BdG[2N+1:end, 2N+1:end] ≈ -transpose(rotated_H_BdG[1:2N, 1:2N])
+        @test rotated_H_BdG[1:2N, 2N+1:end] ≈ -transpose(rotated_H_BdG[1:2N, 2N+1:end])
+
+        state = get_projected_state(H_BdG_func, η, N)
+        rotated_state = get_projected_state(rotated_H_BdG_func, η, N)
+
+        # the amplitudes of all spin configurations agree up to one common phase
+        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # as vectors over the sites
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
+        rotated_amplitudes = [QuantumNaturalfPEPS.get_amplitude(rotated_state, configuration) for configuration in configurations]
+        common_phase = rotated_amplitudes[argmax(abs.(amplitudes))] / amplitudes[argmax(abs.(amplitudes))]
+        @test isapprox(abs(common_phase), 1; atol=1e-10)
+        @test maximum(abs, rotated_amplitudes .- common_phase .* amplitudes) < 1e-10 * maximum(abs, amplitudes)
+
+        # The log-derivatives agree as well. They are compared for the 20 configurations with the largest weight after
+        # the reference, which is the one with the largest weight.
+        by_weight = sortperm(abs.(amplitudes); rev=true)
+        largest_deviation = get_largest_gradient_deviation(state, rotated_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
+        @test largest_deviation < 1e-8
+    end
+
+    @testset "A gauge rotation of the partons does not change the projected state (8x8, 50 configurations) ($(parent.name))" for parent in parents
+        (; pairing) = parent
+        Lx, Ly = 8, 8
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing)
+        rotated_H_BdG_func = get_rotated_hamiltonian(H_BdG_func, get_gauge_rotation(get_gauge_angles(N)))
+        state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2)
+        rotated_state = get_projected_state(rotated_H_BdG_func, η, N; Nup=N ÷ 2)
+
+        # random configurations with Sz = 0, as vectors over the sites
+        configurations = [shuffle(vcat(zeros(Int, N ÷ 2), ones(Int, N ÷ 2))) for _ in 1:50]
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
+        rotated_amplitudes = [QuantumNaturalfPEPS.get_amplitude(rotated_state, configuration) for configuration in configurations]
+        common_phase = rotated_amplitudes[argmax(abs.(amplitudes))] / amplitudes[argmax(abs.(amplitudes))]
+        @test isapprox(abs(common_phase), 1; atol=1e-6)
+        # The amplitudes of random configurations differ by many orders of magnitude, so every one is compared relative
+        # to its own size.
+        @test maximum(abs.(rotated_amplitudes .- common_phase .* amplitudes) ./ abs.(amplitudes)) < 1e-6
+    end
+
+    @testset "Log-derivatives against the exact ones from the parton Fock space (2x4) ($(parent.name))" for parent in parents
+        (; pairing) = parent
+        Lx, Ly = 2, 4
+        N = Lx * Ly
+        staggered_field = 0.5 # in units of the hopping
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+        state = get_projected_state(H_BdG_func, η, N)
+
+        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # all spin configurations, as vectors over the sites
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
+        reference = configurations[argmax(abs.(amplitudes))]
+        # The log-derivative divides by the amplitude, so for a very small amplitude it has few accurate digits. The
+        # configurations with at least 0.1 % of the largest weight are tested: 234 (hopping only) and 228 (with pairing) of 256.
+        tested = configurations[abs2.(amplitudes) .> 1e-3 * maximum(abs2, amplitudes)]
+        @test length(tested) > 200
+
+        # Log-derivatives relative to those of the reference configuration, as matrix with one row per configuration
+        # and one column per parameter. The part that is the same for all configurations comes from the phase and the
+        # norm of the state, which are free and can change with the parameters.
+        reference_gradient = get_log_gradient(state, reference, Lx, Ly)
+        relative_gradients = reduce(vcat, [transpose(get_log_gradient(state, configuration, Lx, Ly) .- reference_gradient) for configuration in tested])
+
+        # the same, exact, from perturbation theory in the Fock space of the partons; the reference is its first row
+        exact_gradients = get_exact_log_gradients(H_BdG_func, η, vcat([reference], tested))
+        exact_relative_gradients = exact_gradients[2:end, :] .- transpose(exact_gradients[1, :])
+
+        # Both are exact, so they differ only by rounding. Measured for hopping only: 6e-14, with log-derivatives up
+        # to 1.3. Not measured yet with pairing.
+        @test maximum(abs, relative_gradients .- exact_relative_gradients) < 1e-10
+
+        # The pair amplitudes are the second half of the parameters. The amplitudes depend on them exactly if the mask
+        # on the pairing block is off.
+        pair_parameters = length(η)÷2+1:length(η)
+        @test (maximum(abs, exact_relative_gradients[:, pair_parameters]) > 0) == pairing
+    end
+
+    @testset "Pair amplitudes that are zero have no log-derivative (2x4)" begin
+        Lx, Ly = 2, 4
+        N = Lx * Ly
+        staggered_field = 0.5 # in units of the hopping
+        # the Hamiltonian with pairing, without the mask, at pair amplitudes that are all zero
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=true, staggered_field)
+        pair_parameters = length(η)÷2+1:length(η)
+        η[pair_parameters] .= 0
+        state = get_projected_state(H_BdG_func, η, N)
+
+        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # all spin configurations, as vectors over the sites
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
+        reference_gradient = get_log_gradient(state, configurations[argmax(abs.(amplitudes))], Lx, Ly)
+        tested = configurations[abs2.(amplitudes) .> 1e-3 * maximum(abs2, amplitudes)]
+        largest_pair_derivative = maximum(maximum(abs, (get_log_gradient(state, configuration, Lx, Ly) .- reference_gradient)[pair_parameters]) for configuration in tested)
+        @test largest_pair_derivative < 1e-10
     end
 end;
