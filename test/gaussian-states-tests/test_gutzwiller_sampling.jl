@@ -53,7 +53,7 @@ using Test
        exactly one parton per site, it is a freedom that only the sampling uses.)
     2. The probability for the sites not drawn yet is estimated in closed form from the parent, from single sites
        and from pairs of sites (ProjectedGaussianSchurCache). The state picks the pairs itself: every site with the
-       three sites it is correlated with most strongly in the parent. No spins of later sites are drawn or tried
+       three sites it is correlated with most strongly in the tilted parent. No spins of later sites are drawn or tried
        out for this.
     q is a proposal, not the exact distribution. Its quality is the effective share of the samples,
 
@@ -96,9 +96,18 @@ using Test
        creates two quasiparticles on top of the parent. No finite difference is used. Only differences between
        two configurations are compared: the phase and the norm of the state are free and can change with the
        parameters, which adds the same number to the log-derivatives of all configurations.
-    8. Pair amplitudes that are zero, 2×4 lattice. A small pair amplitude adds or removes two partons, and such a
-       state has no weight at one parton per site. So the amplitudes change only in second order, and the
-       log-derivatives with respect to these pair amplitudes are zero.
+       This is done for real and for imaginary hoppings. With real hoppings the log-derivatives are real: the field
+       makes the amplitudes complex, but only by phases that do not depend on the parameters. With imaginary hoppings
+       the flux through the triangles is ±π/2 instead of 0 and π. No choice of phases makes such a Hamiltonian real,
+       and the log-derivatives are complex.
+    8. Determinant and Pfaffian, 4×4 lattice, exact, with the staggered field. For a parent without pairing the state
+       uses determinants, for a parent with pairing Pfaffians. The Pfaffians also hold without pairing. Both are
+       applied to the same hopping Hamiltonian: the amplitudes of all configurations agree up to one common phase,
+       and the log-derivatives agree, also those with respect to the pair amplitudes, which are zero here. (A small
+       pair amplitude adds or removes two partons, and such a state has no weight at one parton per site.)
+    9. Weak pairing, 2×4 lattice, exact, with the staggered field. The pair amplitudes are 10^-4 times those of the
+       other tests. The occupations of the parent are then almost 0 or 1, and an amplitude that is computed from
+       them loses its accuracy. The amplitudes are compared with the parton Fock space, as in test 1.
 =#
 
 Random.seed!(1234)
@@ -127,11 +136,13 @@ end
 # `pairing=false` is a mask on the pairing block: it sets D to zero, which leaves the hopping Hamiltonian [T 0; 0 -Tᵀ].
 # `staggered_field` adds the field ±staggered_field in the y direction of the spin, with alternating sign from site to
 # site: the term ±staggered_field σ_y between the up and the down parton of each site.
-function build_parton_H_BdG(η, Lx, Ly; pairing=true, staggered_field=0.0)
+# `complex_hopping=true` multiplies every hopping by i. The parameters in `η` stay real.
+function build_parton_H_BdG(η, Lx, Ly; pairing=true, staggered_field=0.0, complex_hopping=false)
     n_modes = 2 * Lx * Ly
     bonds = QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)
     hoppings, pair_amplitudes = η[1:length(bonds)], η[length(bonds)+1:end]
-    element_type = staggered_field == 0 ? eltype(η) : complex(eltype(η))
+    complex_hopping && (hoppings = im .* hoppings)
+    element_type = staggered_field == 0 && !complex_hopping ? eltype(η) : complex(eltype(η))
     T = zeros(element_type, n_modes, n_modes)
     D = zeros(element_type, n_modes, n_modes)
     for (bond, hopping, pair_amplitude) in zip(bonds, hoppings, pair_amplitudes)
@@ -160,10 +171,10 @@ end
 
 # The Hamiltonian of the parent as function of its parameters and of the number of its modes, as a GaussianState takes
 # it, and the parameters η: the hopping and the pair amplitude of every bond.
-function get_parton_hamiltonian(Lx, Ly; pairing, staggered_field=0.0)
+function get_parton_hamiltonian(Lx, Ly; pairing, staggered_field=0.0, complex_hopping=false)
     bonds = QuantumNaturalfPEPS.triangular_lattice_bonds(Lx, Ly; shell=1)
     η = vcat([get_flux_sign(bond) for bond in bonds], [get_pair_amplitude(bond) for bond in bonds])
-    return (η, _) -> build_parton_H_BdG(η, Lx, Ly; pairing, staggered_field), η
+    return (η, _) -> build_parton_H_BdG(η, Lx, Ly; pairing, staggered_field, complex_hopping), η
 end
 
 # The Gutzwiller-projected parton state. `pairing` chooses the parent: hopping only (false) or hopping + pairing (true).
@@ -675,19 +686,24 @@ parents = (
         @test maximum(abs.(rotated_amplitudes .- common_phase .* amplitudes) ./ abs.(amplitudes)) < 1e-6
     end
 
-    @testset "Log-derivatives against the exact ones from the parton Fock space (2x4) ($(parent.name))" for parent in parents
+    hopping_cases = (
+        (name="real hopping", complex_hopping=false),
+        (name="imaginary hopping", complex_hopping=true),
+    )
+    @testset "Log-derivatives against the exact ones from the parton Fock space (2x4) ($(case.name), $(parent.name))" for case in hopping_cases, parent in parents
+        (; complex_hopping) = case
         (; pairing) = parent
         Lx, Ly = 2, 4
         N = Lx * Ly
         staggered_field = 0.5 # in units of the hopping
-        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field)
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field, complex_hopping)
         state = get_projected_state(H_BdG_func, η, N)
 
         configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # all spin configurations, as vectors over the sites
         amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
         reference = configurations[argmax(abs.(amplitudes))]
         # The log-derivative divides by the amplitude, so for a very small amplitude it has few accurate digits. The
-        # configurations with at least 0.1 % of the largest weight are tested: 234 (hopping only) and 228 (with pairing) of 256.
+        # configurations with at least 0.1 % of the largest weight are tested: 228 to 234 of 256.
         tested = configurations[abs2.(amplitudes) .> 1e-3 * maximum(abs2, amplitudes)]
         @test length(tested) > 200
 
@@ -701,9 +717,17 @@ parents = (
         exact_gradients = get_exact_log_gradients(H_BdG_func, η, vcat([reference], tested))
         exact_relative_gradients = exact_gradients[2:end, :] .- transpose(exact_gradients[1, :])
 
-        # Both are exact, so they differ only by rounding. Measured for hopping only: 6e-14, with log-derivatives up
-        # to 1.3. Not measured yet with pairing.
+        # Both are exact, so they differ only by rounding: at most 2e-13 in the four cases, with log-derivatives of order 1.
         @test maximum(abs, relative_gradients .- exact_relative_gradients) < 1e-10
+
+        # With imaginary hoppings the log-derivatives have an imaginary part of order 1 (measured: up to 3.7 for hopping
+        # only and 2.2 with pairing). With real hoppings they are real.
+        largest_imaginary_part = maximum(abs, imag.(exact_relative_gradients))
+        if complex_hopping
+            @test largest_imaginary_part > 0.1
+        else
+            @test largest_imaginary_part < 1e-10
+        end
 
         # The pair amplitudes are the second half of the parameters. The amplitudes depend on them exactly if the mask
         # on the pairing block is off.
@@ -711,21 +735,53 @@ parents = (
         @test (maximum(abs, exact_relative_gradients[:, pair_parameters]) > 0) == pairing
     end
 
-    @testset "Pair amplitudes that are zero have no log-derivative (2x4)" begin
-        Lx, Ly = 2, 4
+    @testset "Determinant and Pfaffian give the same projected state for a parent without pairing (4x4, exact)" begin
+        Lx, Ly = 4, 4
         N = Lx * Ly
         staggered_field = 0.5 # in units of the hopping
         # the Hamiltonian with pairing, without the mask, at pair amplitudes that are all zero
         H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=true, staggered_field)
-        pair_parameters = length(η)÷2+1:length(η)
-        η[pair_parameters] .= 0
-        state = get_projected_state(H_BdG_func, η, N)
+        η[length(η)÷2+1:end] .= 0
 
-        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # all spin configurations, as vectors over the sites
+        # The state chooses the determinants itself, because the pairing block is zero. The second state is the same,
+        # but its parent is built for the Pfaffians.
+        determinant_state = get_projected_state(H_BdG_func, η, N)
+        pfaffian_state = get_projected_state(H_BdG_func, η, N)
+        pfaffian_state.parent = QuantumNaturalfPEPS._paired_parent(Matrix(H_BdG_func(η, 2N)), N, pfaffian_state.gap_tolerance)
+        @test determinant_state.parent isa QuantumNaturalfPEPS.SlaterParent
+        @test pfaffian_state.parent isa QuantumNaturalfPEPS.PairedParent
+
+        # the amplitudes of all spin configurations agree up to one common phase
+        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # as vectors over the sites
+        determinants = [QuantumNaturalfPEPS.get_amplitude(determinant_state, configuration) for configuration in configurations]
+        pfaffians = [QuantumNaturalfPEPS.get_amplitude(pfaffian_state, configuration) for configuration in configurations]
+        common_phase = pfaffians[argmax(abs.(determinants))] / determinants[argmax(abs.(determinants))]
+        @test isapprox(abs(common_phase), 1; atol=1e-10)
+        @test maximum(abs, pfaffians .- common_phase .* determinants) < 1e-10 * maximum(abs, determinants)
+
+        # The log-derivatives agree as well, with respect to the hoppings and to the pair amplitudes. They are compared
+        # for the 20 configurations with the largest weight after the reference, which is the one with the largest weight.
+        by_weight = sortperm(abs.(determinants); rev=true)
+        largest_deviation = get_largest_gradient_deviation(determinant_state, pfaffian_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
+        @test largest_deviation < 1e-10
+    end
+
+    @testset "Weak pairing against the parton Fock space (2x4, exact)" begin
+        Lx, Ly = 2, 4
+        N = Lx * Ly
+        staggered_field = 0.5 # in units of the hopping
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=true, staggered_field)
+        η[length(η)÷2+1:end] .*= 1e-4 # the pair amplitudes
+        state = get_projected_state(H_BdG_func, η, N)
+        @test state.parent isa QuantumNaturalfPEPS.PairedParent # the weak pairing is not taken as zero
+
+        # the amplitudes of all spin configurations agree with the exact ones up to one common phase
+        parent_fock_state = get_parent_fock_state(H_BdG_func(η, 2N))
+        configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # as vectors over the sites
+        amplitudes_exact = [parent_fock_state[get_fock_index(configuration)] for configuration in configurations]
         amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
-        reference_gradient = get_log_gradient(state, configurations[argmax(abs.(amplitudes))], Lx, Ly)
-        tested = configurations[abs2.(amplitudes) .> 1e-3 * maximum(abs2, amplitudes)]
-        largest_pair_derivative = maximum(maximum(abs, (get_log_gradient(state, configuration, Lx, Ly) .- reference_gradient)[pair_parameters]) for configuration in tested)
-        @test largest_pair_derivative < 1e-10
+        common_phase = amplitudes[argmax(abs.(amplitudes_exact))] / amplitudes_exact[argmax(abs.(amplitudes_exact))]
+        @test isapprox(abs(common_phase), 1; atol=1e-12)
+        @test maximum(abs, amplitudes .- common_phase .* amplitudes_exact) < 1e-12
     end
 end;

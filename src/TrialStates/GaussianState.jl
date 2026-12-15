@@ -1,20 +1,24 @@
 """
     GaussianAmplitudeCache
 
-A struct to cache intermediate results for efficient amplitude calculations in Gaussian states.
+The amplitudes of a fermionic Gaussian state `|ψ⟩`, relative to one reference configuration `r` with a large amplitude.
+
+Let `a_m = f_m` on the empty and `a_m = f†_m` on the occupied modes of `r`, so that `r` has no excitation `a†_m`. Then
+```
+    |ψ⟩ = ⟨r|ψ⟩ exp(1/2 Σ_mn Z[m,n] a†_m a†_n) |r⟩,    ⟨s|ψ⟩ = ± ⟨r|ψ⟩ Pf(Z[F,F]),
+```
+where `F` are the modes on which the configuration `s` differs from `r`. The sign comes from the order of the fermions.
 
 # Fields
-- `R_mat_full::Matrix{ComplexF64}`: The full R matrix used in the amplitude calculation, with dimensions M_A x N where M_A is the number of occupied sites in the reference state.
-- `Q_mat::Matrix{ComplexF64}`: The Q matrix used in the amplitude calculation, with dimensions N x N.
-- `parity::Int`: The parity of the reference state, defined as mod(M_A, 2) where M_A is the number of occupied sites in the reference state. This is used for the parity selection rule in amplitude calculations.
-- `inv_v_prod::Float64`: The inverse of the product of the absolute values of the Vbar[i-1, i] elements from the Bloch-Messiah decomposition, which is a normalization factor in the amplitude calculation.
+- `reference::Vector{Int}`: The reference configuration `r` (0 or 1 for every mode).
+- `Z::Matrix{ComplexF64}`: The skew-symmetric matrix `Z`. The signs are included: `Z[m,n]` is multiplied by -1 for every occupied mode of `r` before `m` and before `n`.
+- `amplitude::ComplexF64`: The amplitude `⟨r|ψ⟩`.
 
 """
 struct GaussianAmplitudeCache
-    R_mat_full::Matrix{ComplexF64}
-    Q_mat::Matrix{ComplexF64}
-    parity::Int
-    inv_v_prod::Float64
+    reference::Vector{Int}
+    Z::Matrix{ComplexF64}
+    amplitude::ComplexF64
 end
 
 """
@@ -104,7 +108,7 @@ The struct also includes the variational parameters η used to construct H_BdG.
 - `η::AbstractVector{<:Number}`: The vector of variational parameters used to construct H_BdG, which can be optimized during the training process.
 - `N::Int`: The number of sites.
 - `parity_sector::Int`: The parity sector of the state, which can be either 0 (even) or 1 (odd).
-- `occ_ref::Vector{Int}`: The quasiparticle occupation reference, which is important for selecting the correct Bogoliubov vacuum in the Bloch-Messiah decomposition.
+- `occ_ref::Vector{Int}`: The quasiparticle occupation reference, which is important for selecting the correct Bogoliubov vacuum.
                         It is constructed from the combination of the `parity_sector` and the `target_state`.
 - `loggrad_cache::Union{Nothing,GaussianLogGradientCache}`: The data for the log-derivatives of the amplitudes with respect to the variational parameters (`nothing` if `cache_gradients=false`).
 
@@ -118,7 +122,7 @@ mutable struct GaussianState <: AbstractTrialState
     target_state::Int # ground state (0), first excited state (1) and so on up to the Nth mode
     target_Sz::Union{Nothing,Real} # total magnetization sector, or nothing for unconstrained filling
     n_flavours::Int # interleaved parton flavours per physical site
-    occ_ref::Vector{Int} # quasiparticle occupation reference. Important for selecting the correct Bogoliubov vacuum in Bloch-Messiah decomposition.
+    occ_ref::Vector{Int} # quasiparticle occupation reference. Important for selecting the correct Bogoliubov vacuum.
     cache_gradients::Bool # whether the log-gradient data is built for variational optimization
     loggrad_cache::Union{Nothing,GaussianLogGradientCache} # data for the log-derivatives Ok of the amplitudes
     amplitude_cache::GaussianAmplitudeCache # Cache for efficient amplitude calculations
@@ -193,7 +197,7 @@ getParity(GS::GaussianState) = Int(sign(real(pfaffian(2 * GS.Γ)))) == 1 ? 0 : 1
 getParity(Γ::AbstractMatrix) = Int(sign(real(pfaffian(2 * Γ)))) == 1 ? 0 : 1
 Parameters(GS::GaussianState) = GS.η
 
-# Gaussian (Bloch-Messiah/Pfaffian) amplitudes ⟨s|ψ⟩ are complex in general, so a joint PEPS×Gaussian wavefunction is complex even when the PEPS is real.
+# Gaussian (Pfaffian) amplitudes ⟨s|ψ⟩ are complex in general, so a joint PEPS×Gaussian wavefunction is complex even when the PEPS is real.
 Base.eltype(::GaussianState) = ComplexF64
 
 """
@@ -729,14 +733,14 @@ function set_occ_projector_block!(M_j::AbstractMatrix, site_colmajor::Int, n_j::
 end
 
 """
-    get_amplitude(cache::GaussianAmplitudeCache, occ_string::Vector{Int})
+    get_amplitude(cache::GaussianAmplitudeCache, occ_string::AbstractVector{<:Integer})
 
-Returns the amplitude `⟨s|ψ⟩` for a fermionic Gaussian state |Ψ>.
-It uses the overlap formula from: http://arxiv.org/abs/2111.09101 and https://link.aps.org/doi/10.1103/PhysRevB.107.125128
+Returns the amplitude `⟨s|ψ⟩` for a fermionic Gaussian state |Ψ>, from the modes on which `s` differs from the reference
+configuration of `cache` (see `GaussianAmplitudeCache`).
 
 # Keyword Arguments
-- `cache::GaussianAmplitudeCache`: The preconstructed cache of intermediate matrices.
-- `occ_string::Vector{Int}`: The configuration `s`.
+- `cache::GaussianAmplitudeCache`: The amplitudes relative to a reference configuration.
+- `occ_string::AbstractVector{<:Integer}`: The configuration `s`.
                             A vector of occupation numbers (0 or 1) for each site, of length `N`.
                             The ordering of the occupation string is: `[n_1, n_2, ..., n_N]` where `n_j` is the occupation number for site `j`.
 
@@ -744,173 +748,84 @@ It uses the overlap formula from: http://arxiv.org/abs/2111.09101 and https://li
 - `ComplexF64`: The amplitude `⟨s|ψ⟩`, where `s=(s1,s2,...,sN)` is the occupation configuration of all `N` sites.
 
 """
-function get_amplitude(cache::GaussianAmplitudeCache, occ_string::Vector{Int})
-    # Boolean occupation vector to select rows from R_mat_full (true if occupied)
-    occ_bool = occ_string .== 1
-    M_prime = sum(occ_bool)
-
-    # parity selection rule: if M and M' have different parity, overlap vanishes
-    if mod(M_prime, 2) != cache.parity
-        return zero(eltype(cache.Q_mat))
-    end
-
-    if M_prime != 0
-        R_mat = cache.R_mat_full[occ_bool, :]
-
-        fsign = isodd((M_prime * (M_prime - 1)) ÷ 2) ? -1 : 1 # fermionic sign from reordering
-        pf = pfaffian([zeros(ComplexF64, M_prime, M_prime) R_mat; -transpose(R_mat) cache.Q_mat])
-
-        return fsign * pf * cache.inv_v_prod
-    end
-
-    return pfaffian(cache.Q_mat) * cache.inv_v_prod
+function get_amplitude(cache::GaussianAmplitudeCache, occ_string::AbstractVector{<:Integer})
+    F = _flipped_modes(cache, occ_string)
+    Z = cache.Z
+    isodd(length(F)) && return zero(ComplexF64) # parity selection rule
+    isempty(F) && return cache.amplitude
+    length(F) == 2 && return cache.amplitude * Z[F[1], F[2]]
+    length(F) == 4 && return cache.amplitude *
+        (Z[F[1], F[2]] * Z[F[3], F[4]] - Z[F[1], F[3]] * Z[F[2], F[4]] + Z[F[1], F[4]] * Z[F[2], F[3]])
+    return cache.amplitude * pfaffian(Z[F, F])
 end
 function get_amplitude(GS::GaussianState, occ_string::Vector{Int})
     return get_amplitude(GS.amplitude_cache, occ_string)
 end
 
-"""
-    GaussianFlipAmplitudeCache(cache::GaussianAmplitudeCache, occ_string; max_flips=4)
-
-Amplitudes `⟨s'|ψ⟩` of configurations `s'` that differ from the reference `s = occ_string` in a few
-occupations (the flipped configurations of a local energy), from one inverse per reference instead of one
-Pfaffian per `s'`.
-
-`get_amplitude` evaluates `⟨s|ψ⟩ = fsign(M) Pf(B[I,I]) inv_v_prod` with the fixed skew-symmetric matrix
-`B = [0 R; -Rᵀ Q]` (`R = R_mat_full`, `Q = Q_mat`), the `M` occupied sites of `s` and the index set
-`I = (occupied sites..., N+1, …, N+K)`. If `s'` empties the sites `E ⊂ I` and fills the sites `F`, then
-```
-    Pf(B[I',I']) = ± Pf(X) Pf(G),   G = [ B[F,F] + Pᵀ X⁻¹ P    -(X⁻¹P)[E,:]ᵀ
-                                          (X⁻¹P)[E,:]            (X⁻¹)[E,E]   ],   X = B[I,I],  P = B[I,F],
-```
-(Schur complement for the filled sites, the Pfaffian form of Jacobi's identity for the emptied ones), with the
-sign of the index reorderings. `G` is (|E|+|F|)×(|E|+|F|), 2×2 for a hop. Configurations with more than
-`max_flips` changed sites, and all of them if `⟨s|ψ⟩ = 0` or `X` is singular, use the full Pfaffian.
-"""
-struct GaussianFlipAmplitudeCache
-    amplitude_cache::GaussianAmplitudeCache
-    occ::Vector{Int}             # reference configuration s
-    amplitude::ComplexF64        # ⟨s|ψ⟩, exactly as get_amplitude(amplitude_cache, occ)
-    occupied_after::Vector{Int}  # number of occupied sites of s after each site
-    position::Vector{Int}        # position of each occupied site in I (0 for an empty site)
-    Xinv::Matrix{ComplexF64}     # B[I,I]⁻¹
-    XinvP::Matrix{ComplexF64}    # B[I,I]⁻¹ B[I,1:N]
-    PXinvP::Matrix{ComplexF64}   # B[1:N,1:N] + B[I,1:N]ᵀ B[I,I]⁻¹ B[I,1:N]
-    low_rank::Bool               # false: every amplitude from the full Pfaffian
-    max_flips::Int
+# the modes on which the configuration differs from the reference configuration
+function _flipped_modes(cache::GaussianAmplitudeCache, occ_string::AbstractVector{<:Integer})
+    length(occ_string) == length(cache.reference) || throw(DimensionMismatch(
+        "the configuration has $(length(occ_string)) sites, the Gaussian state $(length(cache.reference))",
+    ))
+    return [m for m in eachindex(cache.reference) if occ_string[m] != cache.reference[m]]
 end
 
-function GaussianFlipAmplitudeCache(
-    cache::GaussianAmplitudeCache,
-    occ_string::AbstractVector{<:Integer};
-    max_flips::Int=4,
-)
-    occ = collect(Int, occ_string)
-    R = cache.R_mat_full
-    N, K = size(R)
-    length(occ) == N || throw(DimensionMismatch(
-        "the configuration has $(length(occ)) sites, the Gaussian state $N",
-    ))
-    amplitude = get_amplitude(cache, occ)
-    occupied = findall(==(1), occ)
-    M = length(occupied)
-    position = zeros(Int, N)
-    position[occupied] = 1:M
-    occupied_after = zeros(Int, N)
-    for x in N-1:-1:1
-        occupied_after[x] = occupied_after[x+1] + (occ[x+1] == 1)
-    end
+"""
+    change_reference(cache::GaussianAmplitudeCache, occ_string)
 
-    n = M + K
-    low_rank = !iszero(amplitude) && n > 0
-    Xinv = XinvP = PXinvP = Matrix{ComplexF64}(undef, 0, 0)
-    if low_rank
-        X = zeros(ComplexF64, n, n)
-        X[1:M, M+1:n] = R[occupied, :]
-        X[M+1:n, 1:M] = -transpose(R[occupied, :])
-        X[M+1:n, M+1:n] = cache.Q_mat
-        X_fac = lu!(X; check=false)
-        if issuccess(X_fac)
-            Xinv = inv(X_fac)
-            # B[I,1:N] vanishes on the occupied sites and is -Rᵀ on the Bloch-Messiah modes; B[1:N,1:N] = 0
-            XinvP = -(Xinv[:, M+1:n] * transpose(R))
-            PXinvP = -(R * XinvP[M+1:n, :])
-        else
-            low_rank = false
-        end
-    end
-    return GaussianFlipAmplitudeCache(cache, occ, amplitude, occupied_after, position, Xinv, XinvP, PXinvP,
-                                      low_rank, max_flips)
+The same amplitudes relative to the configuration `s = occ_string` as new reference. Configurations that differ from `s` in
+a few occupations (the flipped configurations of a local energy) then need only a Pfaffian of this small size.
+
+With the modes `F` on which `s` differs from the old reference and the others `K`, the new matrix is
+```
+    Z'[F,F] = Z[F,F]⁻¹,   Z'[F,K] = -Z[F,F]⁻¹ Z[F,K],   Z'[K,K] = Z[K,K] - Z[K,F] Z[F,F]⁻¹ Z[F,K].
+```
+If the amplitude of `s` is zero, or so small that more than half of the digits would be lost, `cache` is returned.
+"""
+function change_reference(cache::GaussianAmplitudeCache, occ_string::AbstractVector{<:Integer})
+    F = _flipped_modes(cache, occ_string)
+    amplitude = get_amplitude(cache, occ_string)
+    (isempty(F) || iszero(amplitude)) && return cache
+    Z_FF = lu!(cache.Z[F, F]; check=false)
+    issuccess(Z_FF) || return cache
+    Z_FF_inv = inv(Z_FF)
+    maximum(abs, Z_FF_inv) < 1 / sqrt(eps(Float64)) || return cache
+
+    K = setdiff(eachindex(cache.reference), F)
+    Z_FK = cache.Z[F, K]
+    W = Z_FF_inv * Z_FK
+    Z = similar(cache.Z)
+    Z[F, F] = Z_FF_inv
+    Z[F, K] = -W
+    Z[K, F] = transpose(W)
+    Z[K, K] = cache.Z[K, K] + transpose(Z_FK) * W
+    # the included signs count the occupied modes before a mode, which change with every flipped mode before it
+    Z = _include_signs(Z, occ_string .!= cache.reference)
+    return GaussianAmplitudeCache(collect(Int, occ_string), Z, amplitude)
 end
 
-function get_amplitude(flips::GaussianFlipAmplitudeCache, occ_string::AbstractVector{<:Integer})
-    occ = flips.occ
-    length(occ_string) == length(occ) || throw(DimensionMismatch(
-        "the configuration has $(length(occ_string)) sites, the reference $(length(occ))",
-    ))
-    emptied = Int[]
-    filled = Int[]
-    for x in eachindex(occ)
-        occ_string[x] == occ[x] && continue
-        occ[x] == 1 ? push!(emptied, x) : push!(filled, x)
-    end
-    k, m = length(emptied), length(filled)
-    k + m == 0 && return flips.amplitude
-    if !flips.low_rank || k + m > flips.max_flips
-        return get_amplitude(flips.amplitude_cache, collect(Int, occ_string))
-    end
-    isodd(k + m) && return zero(ComplexF64) # parity selection rule
-
-    # G in the order (filled..., emptied...), built skew-symmetric
-    d = k + m
-    G = zeros(ComplexF64, d, d)
-    position = flips.position
-    for v in 1:m, u in 1:v-1
-        G[u, v] = flips.PXinvP[filled[u], filled[v]]
-    end
-    for v in 1:k, u in 1:m
-        G[u, m + v] = -flips.XinvP[position[emptied[v]], filled[u]]
-    end
-    for v in 1:k, u in 1:v-1
-        G[m + u, m + v] = flips.Xinv[position[emptied[u]], position[emptied[v]]]
-    end
-    for c in 1:d, r in c+1:d
-        G[r, c] = -G[c, r]
-    end
-    pf = d == 2 ? G[1, 2] :
-         d == 4 ? G[1, 2] * G[3, 4] - G[1, 3] * G[2, 4] + G[1, 4] * G[2, 3] :
-         pfaffian(G)
-
-    # Sign of the reorderings: the emptied sites move behind the kept sites and the K Bloch-Messiah modes,
-    # the filled sites (appended behind the kept ones) move to their sorted positions, plus the factors
-    # (-1)^(k(k-1)/2) and (-1)^(mk) of the Pfaffian identities.
-    K = size(flips.amplitude_cache.Q_mat, 1)
-    inversions = (k * (k - 1)) ÷ 2 + m * k
-    for x in emptied
-        inversions += flips.occupied_after[x] - count(>(x), emptied) + K
-    end
-    for x in filled
-        inversions += flips.occupied_after[x] - count(>(x), emptied) + K
-    end
-    M = count(==(1), occ)
-    M_new = M - k + m
-    fsign(n) = isodd((n * (n - 1)) ÷ 2) ? -1 : 1 # fermionic sign of get_amplitude
-    sign = (isodd(inversions) ? -1 : 1) * fsign(M) * fsign(M_new)
-    return sign * pf * flips.amplitude
+# Z[m,n] times -1 for every mode before m and before n that is marked in `modes`, exactly skew-symmetric
+function _include_signs(Z::AbstractMatrix, modes::AbstractVector{Bool})
+    signs = [isodd(before) ? -1 : 1 for before in cumsum(modes) .- modes]
+    return signs .* (Z .- transpose(Z)) ./ 2 .* transpose(signs)
 end
 
 trial_amplitude_cache(GS::GaussianState, sample) =
-    length(sample) == size(GS.amplitude_cache.R_mat_full, 1) ?
-        GaussianFlipAmplitudeCache(GS.amplitude_cache, vec(sample)) : GS
+    length(sample) == GS.N ? change_reference(GS.amplitude_cache, vec(sample)) : GS
 # function get_amplitude(H_BdG::Hermitian, occ_string::Vector{Int})
 #     return get_amplitude(build_amplitude_cache(H_BdG), occ_string)
 # end
 
 """
-    build_amplitude_cache(H_BdG::Hermitian)
+    build_amplitude_cache(H_BdG::Hermitian, parity, occ_ref; n_flavours=1)
 
-Preconstructs the matrices and factors needed for efficient amplitude calculations in Gaussian states via `get_amplitude(cache::GaussianAmplitudeCache, occ_string::Vector{Int})`.
+Builds the `GaussianAmplitudeCache` for `get_amplitude(cache::GaussianAmplitudeCache, occ_string)`.
 
+The reference configuration is built mode by mode: every mode takes its more likely occupation, given the occupations of
+the modes before it. Every factor of its probability is at least 1/2, so its amplitude is never zero.
+
+The operators `Σ_m (A[m] a_m + B[m] a†_m)` that give zero on the state are the columns of `A` and `B`. Applied to the
+exponential form of the state they give `Z = B A⁻¹`, and `|⟨r|ψ⟩|² = |det A|`. The phase of the state is free: `⟨r|ψ⟩ > 0`.
 """
 function build_amplitude_cache(
     H_BdG::Hermitian,
@@ -918,31 +833,25 @@ function build_amplitude_cache(
     occ_ref::Vector{Int};
     n_flavours::Int=1,
 )
-    E, M = bogoliubov(H_BdG)
+    E, M = bogoliubov(H_BdG; n_flavours)
     M = align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours)
-
-    #  select the occupied modes from M based on the reference (Gaussian) state
     N = size(H_BdG, 1) ÷ 2
-    M = M[:, vcat([occ_ref[k] == 1 ? N + k : k for k in 1:N], [occ_ref[k] == 1 ? k : N + k for k in 1:N])]
 
-    # Bloch-Messiah decomposition
-    Dmat, UVmat, Cmat = bloch_messiah_decomposition(M)
+    conditional_state = GaussianSchurSamplingCache(get_Γ_from_bogoliubov(M, occ_ref), collect(1:N), 0)
+    reference = map(1:N) do _
+        occupation = argmax(gaussian_conditional_probabilities(conditional_state)) - 1
+        condition_gaussian!(conditional_state, occupation)
+        return occupation
+    end
+    @assert mod(sum(reference), 2) == parity "The reference configuration does not have the parity of the state."
 
-    Dmat_prime, UVmat_prime, Cmat_prime = truncated_bloch_messiah(Dmat, UVmat, Cmat)
-
-    D, Ubar, Vbar, _ = get_mats_from_bloch_messiah(Dmat_prime, UVmat_prime, Cmat_prime)
-
-    # A paired block contributes det(V̄ₚ)=vₚ², while a fully occupied
-    # blocked level contributes unit determinant. This gauge-invariant form
-    # avoids relying on a particular ordering of canonical blocks.
-    v_prod = exp(logabsdet(Vbar)[1] / 2)
-
-    # compute full matrices for overlap
-    R_mat_full = D * Vbar # has the same ordering as H
-    Q_mat = Ubar * Vbar   # has the same ordering as H
-    Q_mat = (Q_mat - transpose(Q_mat)) / 2 # enforce exact skew-symmetry
-
-    return GaussianAmplitudeCache(R_mat_full, Q_mat, parity, 1 / v_prod)
+    # the operators that give zero on the state, selected from M based on the reference (Gaussian) state
+    annihilators = conj.(M[:, [occ_ref[k] == 1 ? N + k : k for k in 1:N]])
+    f, f_dagger = annihilators[1:N, :], annihilators[N+1:2N, :]
+    occupied = reference .== 1
+    A = ifelse.(occupied, f_dagger, f)
+    B = ifelse.(occupied, f, f_dagger)
+    return GaussianAmplitudeCache(reference, _include_signs(B / A, occupied), exp(logabsdet(A)[1] / 2))
 end
 build_amplitude_cache(GS::GaussianState) = build_amplitude_cache(
     GS.H_BdG_func(GS.η, GS.N),
@@ -1051,7 +960,7 @@ function build_slater_loggradient_cache(
     # cluster and well below any physical gap.
     # =========================================================================
 
-    Fh = eigen(Hermitian(im .* Matrix(H_maj)))
+    Fh = _eigen_robust(Hermitian(im .* Matrix(H_maj)))
     μ = Fh.values; Uh = Fh.vectors
     deg_tol = 1e-7 * max(maximum(abs, μ), one(eltype(μ)))
     invden = ComplexF64[abs(μ[a] - μ[b]) > deg_tol ? 1 / (im * (μ[a] - μ[b])) : 0
@@ -1104,7 +1013,7 @@ function build_gaussian_loggradient_cache(
 )
     H_maj = transform_H_to_majorana_qq(Matrix(H_BdG))
     dim = size(H_maj, 1)
-    Fh = eigen(Hermitian(im .* Matrix(H_maj)))
+    Fh = _eigen_robust(Hermitian(im .* Matrix(H_maj)))
     μ = Fh.values; Uh = Fh.vectors
     deg_tol = 1e-7 * max(maximum(abs, μ), one(eltype(μ)))
     invden = ComplexF64[abs(μ[a] - μ[b]) > deg_tol ? 1 / (im * (μ[a] - μ[b])) : 0
@@ -1275,7 +1184,7 @@ function align_bogoliubov_to_Sz(H_BdG::Hermitian, E::AbstractVector, M::Abstract
         end
         if j > k # degenerate multiplet found, rotate it into an Ŝz eigenbasis
             Mc = @view M[:, k:j] # the degenerate multiplet of quasiparticle modes
-            W[k:j, k:j] = eigen(Hermitian(Mc' * Sz_op * Mc)).vectors
+            W[k:j, k:j] = _eigen_robust(Hermitian(Mc' * Sz_op * Mc)).vectors
         end
         k = j + 1
     end
@@ -1527,11 +1436,11 @@ function get_Γ_from_H_BdG(
     ))
 
     # Diagonalize the BdG Hamiltonian with the Bogoliubov transformation M
-    E, M = bogoliubov(H_BdG)
+    E, M = bogoliubov(H_BdG; n_flavours)
     M = align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours)
 
     # Construct the Correlation matrix in the Dirac basis (diagonal, quasiparticles) (qp-ordered)
-    parity_vac = getParity(get_Γ0_from_H_BdG(H_BdG))
+    parity_vac = getParity(get_Γ_from_bogoliubov(M, zeros(Int, N))) # parity of the vacuum of M
     particle_occ = if target_Sz === nothing
         nfill = mod(parity_sector + parity_vac, 2) + 2 * target_state
         nfill <= N || throw(ArgumentError(
@@ -1552,6 +1461,13 @@ function get_Γ_from_H_BdG(
             n_flavours,
         )
     end
+    return get_Γ_from_bogoliubov(M, particle_occ), particle_occ
+end
+
+# The covariance matrix in the Majorana basis (qq-ordered) of the state with the quasiparticles `particle_occ` of the
+# Bogoliubov transformation `M`
+function get_Γ_from_bogoliubov(M::AbstractMatrix, particle_occ::Vector{Int})
+    N = size(M, 1) ÷ 2
     hole_occ = 1 .- particle_occ
     G_diag_dirac = Diagonal(vcat(particle_occ, hole_occ))
 
@@ -1578,7 +1494,7 @@ function get_Γ_from_H_BdG(
 
     @assert Γ_majorana ≈ -transpose(Γ_majorana) "Γ is not skew-symmetric!"
 
-    return (Γ_majorana - transpose(Γ_majorana)) / 2, particle_occ # we symmetrize to avoid numerical issues
+    return (Γ_majorana - transpose(Γ_majorana)) / 2 # we symmetrize to avoid numerical issues
 end
 
 function transform_H_to_majorana_qq(H_BdG::AbstractMatrix)
@@ -1603,40 +1519,6 @@ function transform_H_to_majorana_qq(H_BdG::AbstractMatrix)
     h = 2 .* imag(H_majorana)
 
     return real.(h)
-end
-
-function get_Γ0_from_H_BdG(H_BdG::Hermitian)
-    N = size(H_BdG, 1) ÷ 2
-
-    # Diagonalize the BdG Hamiltonian with the Bogoliubov transformation M
-    _, M = bogoliubov(H_BdG)
-
-    G_diag_dirac = build_G_diag_dirac(zeros(Int, N)) # vacuum state
-
-    # Transform G to the original basis using the Bogoliubov transformation M (qp-ordered)
-    G_dirac = M * G_diag_dirac * M'
-
-    # bring to qq-ordering
-    perm = begin
-        p = zeros(Int, 2N)
-        p[1:2:2N] = 1:N
-        p[2:2:2N] = N+1:2N
-        p
-    end
-    G_dirac = G_dirac[perm, perm]
-
-    # Transform G from the Dirac basis to the Majorana basis (qq-ordered) using the transformation matrix Ω
-    Ω0 = [1 1; im -im] ./ sqrt(2)
-    Ω = kron(I(N), Ω0) # Extend to all sites
-
-    G_majorana = Ω * G_dirac * Ω'
-
-    # the covariance matrix is then obtained by
-    Γ_majorana = ( -im .* (2G_majorana - I)) ./ 2
-
-    @assert Γ_majorana ≈ -transpose(Γ_majorana) "Γ is not skew-symmetric!"
-
-    return (Γ_majorana - transpose(Γ_majorana)) / 2 # we symmetrize to avoid numerical issues
 end
 
 """
@@ -1701,7 +1583,7 @@ function residual_tol(As::AbstractMatrix...)
 end
 
 """
-    bogoliubov(H::Hermitian)
+    bogoliubov(H::Hermitian; n_flavours=1)
 
 Return the spectrum and canonical transform that diagonalize the fermionic quadratic Hamiltonian `H`.
 
@@ -1717,7 +1599,7 @@ Degenerate spectra are handled robustly by splitting the modes into two groups:
 - **Exact zero modes** (`|E| <= zero_tol`). Here `+E` and `-E` coincide, so `[X  C(X)]` becomes rank
   deficient and the SVD step is ill-defined. The zero-mode subspace is invariant under particle-hole
   conjugation, so we instead rebuild a particle-hole symmetric (Majorana) basis of it and pair the
-  Majoranas into fermions.
+  Majoranas into fermions. With several flavours (`n_flavours > 1`) the zero modes get a definite Sz.
 
 This guarantees the canonical (anti)commutation relations by construction, so the resulting `M` is always a
 valid Bogoliubov transformation and is well-conditioned for the subsequent Bloch-Messiah decomposition.
@@ -1747,7 +1629,21 @@ function _svd_robust(A)
     return F
 end
 
-function bogoliubov(H::Hermitian; tol=nothing)
+function _eigen_robust(H::Union{Hermitian,Symmetric})
+    # Julia's default eigensolver (LAPACK syevr) can return eigenvectors that are not orthogonal if levels are
+    # nearly equal: the deviation was up to 2e-4 for mean fields with zero modes (2026-12-15). The divide-and-conquer
+    # solver (syevd) was orthogonal on all of them. So: syevr, and if its eigenvectors are not orthogonal, syevd, whose
+    # result is checked as well. Where syevr is correct the result is the same as before.
+    orthonormal(F) = norm(F.vectors' * F.vectors - I, Inf) < residual_tol(F.vectors)
+    F = eigen(H)
+    orthonormal(F) && return F
+    @warn "eigen: syevr returned non-orthogonal eigenvectors, using divide and conquer (syevd)"
+    F = Eigen(LinearAlgebra.LAPACK.syevd!('V', 'U', Matrix(H))...)
+    orthonormal(F) || error("eigen: neither syevr nor syevd gave orthogonal eigenvectors")
+    return F
+end
+
+function bogoliubov(H::Hermitian; n_flavours::Int=1, tol=nothing)
     N = div(size(H, 1), 2)
 
     # Particle-hole conjugation C: [X_u; X_v] -> [conj(X_v); conj(X_u)]. C is the antiunitary
@@ -1756,7 +1652,7 @@ function bogoliubov(H::Hermitian; tol=nothing)
     # the non-negative part of the spectrum.
     _ph_conj(X) = vcat(conj.(X[N+1:end, :]), conj.(X[1:N, :]))
 
-    E0, M0 = eigen(H)
+    E0, M0 = _eigen_robust(H)
     zero_tol = zero_mode_threshold(E0)
 
     # Split the spectrum into strictly positive modes and exact zero modes (|E| <= zero_tol).
@@ -1777,8 +1673,9 @@ function bogoliubov(H::Hermitian; tol=nothing)
 
     if n_zero_pairs > 0
         Dblock = @view H[1:N, N+1:end]
-        if maximum(abs, Dblock) < 1e-7 * max(maximum(abs, H), one(real(eltype(H))))
-            # Number-conserving Hamiltonian (no pairing): the zero modes are particle-hole *pairs*
+        if maximum(abs, Dblock) < residual_tol(H)
+            # Number-conserving Hamiltonian (no pairing, up to the tolerance of the unitarity check of M below: a larger
+            # pairing must not be neglected here, or M fails that check): the zero modes are particle-hole *pairs*
             # ([u;0] particle / [0;v] hole), not genuine Majoranas. Treating them as Majoranas would mix
             # particle and hole and give a non-integer ⟨N⟩. Instead we keep them as ordinary single-particle
             # orbitals: take the particle u-vectors (an orthonormal basis of the upper block of the zero
@@ -1787,13 +1684,32 @@ function bogoliubov(H::Hermitian; tol=nothing)
             # Bogoliubov vacuum is the definite-N, particle-hole-symmetric half-filled ground state.
             Z = M0[:, zero_idx]
             u_basis = _svd_robust(Z[1:N, :]).U[:, 1:n_zero_pairs] # orthonormal particle orbitals
+            if n_flavours > 1
+                # With several flavours every orbital must have a definite Sz before one half is filled: a filled
+                # mixture of up and down cannot be rotated into Sz eigenvectors afterwards. The orbitals are sorted
+                # by Sz and every second one is filled, so that the spins are balanced.
+                u_basis = u_basis * _eigen_robust(Hermitian(u_basis' * Diagonal(sz_per_mode(N, n_flavours)) * u_basis)).vectors
+                u_basis = u_basis[:, vcat(1:2:n_zero_pairs, 2:2:n_zero_pairs)]
+            end
             particles = vcat(u_basis, zeros(eltype(u_basis), N, n_zero_pairs))
             m = n_zero_pairs ÷ 2
             X = hcat(X, particles[:, 1:m], _ph_conj(particles[:, m+1:end]))
         else
             # Exact zero modes: the E = 0 eigenspace is mapped onto itself by C and makes [X  C(X)] rank
             # deficient, so we rebuild a particle-hole symmetric (Majorana) basis and pair them into fermions.
-            X = hcat(X, _zero_mode_fermions(M0[:, zero_idx], _ph_conj, n_zero_pairs))
+            Z = M0[:, zero_idx]
+            if n_flavours > 1
+                # Zero modes with a definite Sz ≠ 0 are no Majoranas: C maps the charge q to -q, so the modes with q > 0
+                # and their C-images are already fermions. One of the two is taken in turn, so that the spins are balanced.
+                # Only the modes with q = 0 (integer spin) are left for the Majorana basis. The charges are multiples of 1/2.
+                Z = Matrix(qr(Z).Q)
+                charges, W = _eigen_robust(Hermitian(Z' * sz_operator_BdG(N, n_flavours) * Z))
+                Z = Z * W
+                charged = Z[:, charges .> 1/4]
+                X = hcat(X, charged[:, 1:2:end], _ph_conj(charged[:, 2:2:end]))
+                Z = Z[:, abs.(charges) .< 1/4]
+            end
+            isempty(Z) || (X = hcat(X, _zero_mode_fermions(Z, _ph_conj, size(Z, 2) ÷ 2)))
         end
     end
 
@@ -1876,7 +1792,7 @@ function _zero_mode_fermions(Z::AbstractMatrix, _ph_conj, n_pairs::Int; tol=noth
     # Its +1 eigenspace (dimension `dim`) is exactly the orthonormal Majorana (C-real) basis.
     Ar, Ai = real.(A), imag.(A)
     Tmat = Symmetric([Ar Ai; Ai -Ar])
-    F = eigen(Tmat)
+    F = _eigen_robust(Tmat)
     plus = findall(>(0), F.values) # eigenvalues are ±1; keep the C-real (+1) subspace
     @assert length(plus) == dim "Zero-mode real structure has wrong +1 multiplicity ($(length(plus)) vs $dim)."
     R = F.vectors[:, plus] # (2·dim) × dim, orthonormal real columns
