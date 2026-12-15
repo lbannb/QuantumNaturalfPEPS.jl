@@ -2,6 +2,7 @@ using QuantumNaturalfPEPS
 using QuantumNaturalGradient
 using ITensors
 using LinearAlgebra
+using Logging
 using Random
 using Test
 
@@ -157,13 +158,10 @@ end
 # lower half of the levels. The projection (2.2.19) keeps the configurations with one fermion per site, and Nup fixes
 # Sz = 0. With the same amplitude on all bonds this is the projected Fermi sea, the exact ground state.
 function get_projected_parton_state(N; hoppings=-ones(N))
-    Lx = 2
     n_flavours = 2 # up and down
     H_BdG_func = (hoppings, _) -> build_ring_hopping_H_BdG(hoppings, N)
     GS = QuantumNaturalfPEPS.GaussianState(H_BdG_func, n_flavours * N; η=hoppings, n_flavours)
-    # the neighbours of the ring: the direct sampling of the projected state uses them for its proposal
-    bonds = [(QuantumNaturalfPEPS.col_major_site(get_ring_coordinates(α, N)..., Lx), QuantumNaturalfPEPS.col_major_site(get_ring_coordinates(mod1(α + 1, N), N)..., Lx)) for α in 1:N]
-    return QuantumNaturalfPEPS.gutzwiller_project(GS; Nup=N ÷ 2, bonds)
+    return QuantumNaturalfPEPS.gutzwiller_project(GS; Nup=N ÷ 2)
 end
 
 # The PEPS that only carries the parton state: bond dimension 1 and amplitude 1 for every configuration.
@@ -203,8 +201,13 @@ function run_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=6
 
     # the PEPS is fixed, only the hoppings are optimized
     Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, haldane_shastry_ham; trial_state, threaded=true, fix_peps=true)
+    # Some changes of the hoppings hardly change the projected state (a common factor of all hoppings does not change
+    # it at all). The solver leaves out these directions: the eigenvalues of the metric below 1e-3 of the largest one.
+    # With the default of the solver (1e-6) the sampling noise in these directions makes the optimization unstable.
+    solver = QuantumNaturalGradient.EigenSolver(1e-3)
     loss_value, trained_hoppings, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(QuantumNaturalfPEPS.Parameters(trial_state));
-            integrator=QuantumNaturalGradient.Euler(lr=0.05),
+            integrator=QuantumNaturalGradient.Euler(lr=0.2),
+            solver,
             verbosity=verbosity,
             sample_nr=nsamples,
             maxiter=maxiter,
@@ -231,14 +234,38 @@ function run_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=6
     end
 end
 
-@testset "Haldane-Shastry model" begin
-    @testset "Haldane-Shastry model: the projected Fermi sea is the exact ground state" begin
-        @testset "N=$N" for N in (10, 14, 18)
-            run_haldane_shastry_test(N)
-        end
-    end
+# A logger that lets every log statement through only the first time it is reached and hands that message to `logger`.
+# It is needed because of the constant PEPS: most pairs of sites of the ring are far apart on the 2 × N/2 lattice, so
+# the package contracts the PEPS exactly for these terms of the Hamiltonian and warns about it for every sample.
+struct FirstOccurrenceLogger{L<:AbstractLogger} <: AbstractLogger
+    logger::L
+    seen_statements::Set{Any}
+    lock::ReentrantLock # the samples are drawn on several threads
+end
+FirstOccurrenceLogger(logger) = FirstOccurrenceLogger(logger, Set{Any}(), ReentrantLock())
 
-    @testset "Haldane-Shastry model: optimization of the projected parton state" begin
-        run_haldane_shastry_test_parton_optimization(14)
+Logging.min_enabled_level(first_occurrence::FirstOccurrenceLogger) = Logging.min_enabled_level(first_occurrence.logger)
+Logging.catch_exceptions(first_occurrence::FirstOccurrenceLogger) = Logging.catch_exceptions(first_occurrence.logger)
+Logging.handle_message(first_occurrence::FirstOccurrenceLogger, args...; kwargs...) = Logging.handle_message(first_occurrence.logger, args...; kwargs...)
+
+# `statement` identifies the log statement in the code, not the text of its message
+function Logging.shouldlog(first_occurrence::FirstOccurrenceLogger, level, _module, group, statement)
+    is_first_occurrence = lock(first_occurrence.lock) do
+        statement in first_occurrence.seen_statements ? false : (push!(first_occurrence.seen_statements, statement); true)
+    end
+    return is_first_occurrence && Logging.shouldlog(first_occurrence.logger, level, _module, group, statement)
+end
+
+with_logger(FirstOccurrenceLogger(current_logger())) do
+    @testset "Haldane-Shastry model" begin
+        @testset "Haldane-Shastry model: the projected Fermi sea is the exact ground state" begin
+            @testset "N=$N" for N in (10, 14, 18)
+                run_haldane_shastry_test(N)
+            end
+        end
+
+        @testset "Haldane-Shastry model: optimization of the projected parton state" begin
+            run_haldane_shastry_test_parton_optimization(14)
+        end
     end
 end;
