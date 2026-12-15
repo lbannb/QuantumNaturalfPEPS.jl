@@ -361,7 +361,7 @@ function ITensors.siteind(peps::AbstractPEPS, i, j)
     if Lx == 1 && Ly == 1
         return firstind(peps[1, 1])
     elseif Lx == 1
-        return uniqueind(peps[i,j], peps[i,j%Ly + 1], peps[i, (j-2+Lx)%Ly+1])
+        return uniqueind(peps[i,j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
     elseif Ly == 1
         return uniqueind(peps[i,j], peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j])
     end
