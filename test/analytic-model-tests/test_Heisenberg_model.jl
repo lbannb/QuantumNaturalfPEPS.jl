@@ -136,7 +136,7 @@ function get_projected_parton_state(Lx, Ly)
     return QuantumNaturalfPEPS.gutzwiller_project(GS; Nup=(Lx * Ly) ÷ 2)
 end
 
-function run_heisenberg_test_joint_optimization(Lx, Ly, J1, J2, h; nsamples=200, maxiter_parton=50, maxiter_joint=100, bdim=2, nsamples_measure=200, verbosity=0)
+function run_heisenberg_test_joint_optimization(Lx, Ly, J1, J2, h; nsamples=500, maxiter_parton=50, maxiter_joint=100, bdim=2, nsamples_measure=2000, verbosity=0)
     hilbert = ITensors.siteinds("S=1/2", Lx, Ly)
     # A PEPS close to the uniform one. Without its random part the joint state is exactly the parton state.
     peps = QuantumNaturalfPEPS.near_uniform_peps(hilbert; bond_dim=bdim)
