@@ -108,6 +108,20 @@ using Test
     9. Weak pairing, 2×4 lattice, exact, with the staggered field. The pair amplitudes are 10^-4 times those of the
        other tests. The occupations of the parent are then almost 0 or 1, and an amplitude that is computed from
        them loses its accuracy. The amplitudes are compared with the parton Fock space, as in test 1.
+    10. Both routes for a parent that conserves Sz, 4×4 lattice, exact, without the field. The state chooses its
+        route itself. If the parent conserves Sz, it takes the fast route: the parent in the particle-hole picture,
+        whose amplitudes are determinants also with pairing. If not (here: with the staggered field), it takes the
+        general route: determinants of the partons without pairing and Pfaffians with pairing. The general route also
+        holds for a parent that conserves Sz, it is only slower. Both routes are applied to the same parent: the
+        amplitudes of all 12 870 configurations with Sz = 0 agree up to one common phase, and the log-derivatives
+        agree. The tests 1, 7 and 9 compare the general route with the parton Fock space, so this ties the fast
+        route to the Fock space as well.
+        Each route has its own sampler. Both take the same steps, so they draw a configuration with the same
+        probability q if they use the same pairs of sites. With pairing this is tested for the pairs the state picks
+        itself (three partners per site). For hopping only several sites have a third and a fourth partner that are
+        equally strong by the symmetry of the lattice, and rounding decides which of the two a route takes: the two
+        routes then use different pairs, and q differs by a few percent, although both are valid proposals. So for
+        hopping only q is compared with all pairs of sites, which leaves no choice.
 =#
 
 Random.seed!(1234)
@@ -362,9 +376,10 @@ end
 =#
 
 # The Gutzwiller-projected state of the ground state of a parton Hamiltonian with the parameters η, from a
-# GaussianState. No conservation of Sz is asked for (n_flavours=1).
-get_projected_state(H_BdG_func, η, N; Nup=nothing) =
-    QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, n_flavours=1); Nup)
+# GaussianState. No conservation of Sz is asked for (n_flavours=1). `partners_per_site` is the number of partners of
+# every site in the pairs of sites that the sampler uses (3 is the default of the state).
+get_projected_state(H_BdG_func, η, N; Nup=nothing, partners_per_site=3) =
+    QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, n_flavours=1); Nup, partners_per_site)
 
 # An SU(2) gauge rotation of the partons with one angle θ per site,
 #     f_↑ -> cos θ f_↑ + i sin θ f†_↓,    f_↓ -> cos θ f_↓ - i sin θ f†_↑,
@@ -782,5 +797,64 @@ parents = (
         common_phase = amplitudes[argmax(abs.(amplitudes_exact))] / amplitudes_exact[argmax(abs.(amplitudes_exact))]
         @test isapprox(abs(common_phase), 1; atol=1e-12)
         @test maximum(abs, amplitudes .- common_phase .* amplitudes_exact) < 1e-12
+    end
+
+    @testset "Both routes give the same projected state for a parent that conserves Sz (4x4, exact) ($(parent.name))" for parent in parents
+        (; pairing) = parent
+        Lx, Ly = 4, 4
+        N = Lx * Ly
+        order = get_sampling_order(Lx, Ly)
+        general_parent_type = pairing ? QuantumNaturalfPEPS.PairedParent : QuantumNaturalfPEPS.SlaterParent
+        # The pairs of sites of the sampler. With pairing every site has its three strongest partners, which is the
+        # default. For hopping only 6 of the 16 sites have a third and a fourth partner of equal strength, and rounding
+        # decides which of the two a route takes. All pairs of sites leave no choice.
+        partners_per_site = pairing ? 3 : N - 1
+
+        # The state chooses its route itself. Without the field the parent conserves Sz, so the state takes the fast
+        # route: the parent in the particle-hole picture and the proposal of this picture.
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing)
+        fast_state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2, partners_per_site)
+        @test fast_state.parent isa QuantumNaturalfPEPS.ParticleHoleParent
+        @test QuantumNaturalfPEPS._proposal(fast_state, order) isa QuantumNaturalfPEPS.GutzwillerProposal
+
+        # With the staggered field the parent does not conserve Sz, so the state takes the general route.
+        H_BdG_func_with_field, _ = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field=0.5)
+        state_with_field = get_projected_state(H_BdG_func_with_field, η, N)
+        @test state_with_field.parent isa general_parent_type
+        @test QuantumNaturalfPEPS._proposal(state_with_field, order) isa QuantumNaturalfPEPS.MajoranaGutzwillerProposal
+
+        # The general route also holds for a parent that conserves Sz. The second state is the same as the first, but
+        # its parent is built for the general route, and with it the covariance matrix from which the samples are drawn.
+        general_state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2, partners_per_site)
+        H_BdG = Matrix(H_BdG_func(η, 2N))
+        general_state.parent = pairing ?
+            QuantumNaturalfPEPS._paired_parent(H_BdG, N, general_state.gap_tolerance) :
+            QuantumNaturalfPEPS._slater_parent(H_BdG[1:2N, 1:2N], N, general_state.gap_tolerance)
+        general_state.covariance_matrix = QuantumNaturalfPEPS._tilted_covariance_matrix(general_state.parent, general_state.tilt)
+        @test general_state.parent isa general_parent_type
+        @test QuantumNaturalfPEPS._proposal(general_state, order) isa QuantumNaturalfPEPS.MajoranaGutzwillerProposal
+
+        # the amplitudes of all spin configurations with Sz = 0 agree up to one common phase
+        all_configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # as vectors over the sites
+        configurations = filter(configuration -> count(==(0), configuration) == N ÷ 2, all_configurations)
+        fast_amplitudes = [QuantumNaturalfPEPS.get_amplitude(fast_state, configuration) for configuration in configurations]
+        general_amplitudes = [QuantumNaturalfPEPS.get_amplitude(general_state, configuration) for configuration in configurations]
+        common_phase = general_amplitudes[argmax(abs.(fast_amplitudes))] / fast_amplitudes[argmax(abs.(fast_amplitudes))]
+        @test isapprox(abs(common_phase), 1; atol=1e-10)
+        @test maximum(abs, general_amplitudes .- common_phase .* fast_amplitudes) < 1e-10 * maximum(abs, fast_amplitudes)
+
+        # The log-derivatives agree as well. They are compared for the 20 configurations with the largest weight after
+        # the reference, which is the one with the largest weight.
+        by_weight = sortperm(abs.(fast_amplitudes); rev=true)
+        largest_deviation = get_largest_gradient_deviation(fast_state, general_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
+        @test largest_deviation < 1e-10
+
+        # The samplers of the two routes draw a configuration with the same probability q. Every 25th configuration is
+        # tested (515 of them). get_log_proposal takes a configuration in the sampling order.
+        # Measured: the two q differ by at most 2e-12 of the largest q. With different pairs of sites they differ by 3 %.
+        tested = configurations[1:25:end]
+        fast_proposal = [exp(get_log_proposal(fast_state, order, configuration[order])) for configuration in tested]
+        general_proposal = [exp(get_log_proposal(general_state, order, configuration[order])) for configuration in tested]
+        @test maximum(abs, general_proposal .- fast_proposal) < 1e-8 * maximum(fast_proposal)
     end
 end;
