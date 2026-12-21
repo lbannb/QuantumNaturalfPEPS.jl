@@ -183,7 +183,7 @@ _direct_sampling_cache(::AbstractTrialState, _) = nothing
 # one mode per PEPS site; parton states with several flavours per site keep the get_prob path
 _direct_sampling_cache(state::GaussianState, order) =
     state.n_flavours == 1 && length(order) == state.N ? GaussianSchurSamplingCache(state; order) : nothing
-_direct_sampling_cache(state::AbstractGutzwillerProjectedState, order) =
+_direct_sampling_cache(state::GutzwillerProjectedState, order) =
     ProjectedGaussianSchurCache(state; order)
 _direct_sampling_cache(state::FrozenTrialState, order) =
     _direct_sampling_cache(state.state, order)

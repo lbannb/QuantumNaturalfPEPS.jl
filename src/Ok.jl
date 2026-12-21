@@ -78,14 +78,6 @@ end
 
 get_Ok(::FrozenTrialState, ::Matrix{Int64}, Ok) = Ok
 
-function get_Ok(
-    trial_state::FixedGutzwillerProjectedState,
-    ::Matrix{Int64},
-    Ok,
-)
-    return Ok
-end
-
 """
     get_Ok(trial_state::GaussianState, S::Matrix{Int64}, Ok)
 
