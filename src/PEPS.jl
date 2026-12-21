@@ -154,8 +154,7 @@ function write!(peps::AbstractPEPS, θ::Vector{T}; reset_double_layer=true, mask
             end
         end
     else
-        # NOTE: Remove in 1 month or so
-        @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
+        # @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
         for j in 1:size(peps, 2), i in 1:size(peps, 1)
             if mask[i,j] != 0
                 shift = prod(dim.(inds(peps[i,j])))
