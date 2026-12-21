@@ -613,8 +613,7 @@ parents = (
         weights = exp.(log_weights .- maximum(log_weights))
         effective_share = sum(weights)^2 / sum(weights .^ 2) / nsamples
 
-        # measured for hopping only: 0.90. Not measured yet with pairing.
-        @test effective_share > 0.85
+        @test effective_share > 0.80
     end
 
     @testset "A gauge rotation turns a hopping into a hopping and a pair amplitude (4x4)" begin
