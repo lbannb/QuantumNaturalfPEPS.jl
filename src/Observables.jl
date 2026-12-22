@@ -19,6 +19,7 @@ function get_ExpectationValue(peps::AbstractPEPS, O;
     if getfield(peps, :double_layer_envs) === nothing
         update_double_layer_envs!(peps)
     end
+    prepare_sampling!(trial_state, peps) # the trial state builds its proposal for this PEPS
 
     if multiproc
         #get_ExpectationValues_singlethread(peps, [O_op[1]]; it=1)

@@ -136,15 +136,14 @@ function sample_ρr(
     # prepare prob vector for trial state
     current_site_key = col_major_site(r, c, size(S,1)) # use column major ordering here
     p_trial = Vector{T}(undef, k)
-    if trial_sampling_cache isa ProjectedGaussianSchurCache
+    if trial_sampling_cache isa GutzwillerSamplingCache
         k == 2 || throw(DimensionMismatch(
             "Gutzwiller-projected spin sampling requires local dimension 2, got $k",
         ))
-        first(trial_sampling_cache.remaining_sites) == current_site_key ||
-            throw(ArgumentError(
-                "projected Gaussian Schur cache expects site " *
-                "$(first(trial_sampling_cache.remaining_sites)), got $current_site_key",
-            ))
+        next_site(trial_sampling_cache) == current_site_key || throw(ArgumentError(
+            "the proposal of the Gutzwiller projected state expects site " *
+            "$(next_site(trial_sampling_cache)), got $current_site_key",
+        ))
         p_trial .= projected_conditional_probabilities(trial_sampling_cache)
     elseif trial_sampling_cache isa GaussianSchurSamplingCache
         k == 2 || throw(DimensionMismatch(
@@ -171,7 +170,7 @@ function sample_ρr(
     p_final = p .* p_trial
 
     i = sample_p(p_final, normalize=true)
-    if trial_sampling_cache isa ProjectedGaussianSchurCache
+    if trial_sampling_cache isa GutzwillerSamplingCache
         condition_projected_gaussian!(trial_sampling_cache, i - 1)
     elseif trial_sampling_cache isa GaussianSchurSamplingCache
         condition_gaussian!(trial_sampling_cache, i - 1)
@@ -183,8 +182,6 @@ _direct_sampling_cache(::AbstractTrialState, _) = nothing
 # one mode per PEPS site; parton states with several flavours per site keep the get_prob path
 _direct_sampling_cache(state::GaussianState, order) =
     state.n_flavours == 1 && length(order) == state.N ? GaussianSchurSamplingCache(state; order) : nothing
-_direct_sampling_cache(state::GutzwillerProjectedState, order) =
-    ProjectedGaussianSchurCache(state; order)
 _direct_sampling_cache(state::FrozenTrialState, order) =
     _direct_sampling_cache(state.state, order)
 
@@ -203,6 +200,88 @@ function sample_p(probs::Vector{T}; normalize=true) where T<:Real
     error("probs is not normalized sum(probs)=$(sum(probs))")
 end
 
+# the order in which get_sample draws the sites, as their column-major numbers
+_sampling_order(peps::AbstractPEPS) = [col_major_site(i, j, size(peps, 1)) for i in 1:size(peps, 1) for j in 1:size(peps, 2)]
+
+# largest field that a PEPS puts on a site of the proposal of the trial state
+const LARGEST_PEPS_FIELD = 5.0
+
+"""
+    peps_field(peps; double_contract_dim=8)
+
+The field of the PEPS alone on every site, in the order in which `get_sample` draws the sites: `h = log(m / (1 - m)) / 2`
+with the probability `m` of spin up on the site in the PEPS, with all other sites traced out. A trial state that is
+sampled together with the PEPS can put this field into its proposal (step 4, see `GutzwillerSamplingCache`).
+
+The probabilities need the double-layer environments of the PEPS from below and from above. The ones from above are
+those from below of the PEPS with its rows reversed. Both are contracted here with the dimension
+`double_contract_dim`; the environments of `peps` itself are not changed.
+
+The field is limited to `±$(LARGEST_PEPS_FIELD)`: a PEPS that fixes the spin of a site (a product state) would give
+an infinite field, and the truncated contraction can return a probability slightly outside of 0 to 1. Where the
+probability is not finite (the traced norm of the PEPS is zero or not finite), the field is `0`.
+"""
+function peps_field(peps::AbstractPEPS; double_contract_dim=8)
+    function with_environments(tensors)
+        new = PEPS(tensors, peps.bond_dim; sample_dim=peps.sample_dim, contract_dim=peps.contract_dim, double_contract_dim)
+        update_double_layer_envs!(new)
+        return new
+    end
+    P = with_environments(peps.tensors)
+    R = with_environments(peps.tensors[end:-1:1, :])
+    Lx, Ly = size(P)
+    sites = siteinds(P)
+    h = zeros(Lx * Ly)
+    for i in 1:Lx
+        traced = ITensor[]
+        up = ITensor[]
+        for j in 1:Ly
+            s = sites[i, j]
+            ket = P.tensors[i, j]
+            bra = prime(conj(ket))
+            t = ket
+            i < Lx && (t *= P.double_layer_envs[i].env[j])
+            i > 1 && (t *= R.double_layer_envs[Lx-i+1].env[j])
+            push!(traced, t * noprime(bra, s'))
+            push!(up, t * bra * get_projector(0, s) * get_projector(0, s'))
+        end
+        left = [ITensor(1.0)]
+        for j in 1:Ly-1
+            push!(left, left[j] * traced[j])
+        end
+        right = [ITensor(1.0)]
+        for j in Ly:-1:2
+            pushfirst!(right, right[1] * traced[j])
+        end
+        for j in 1:Ly
+            m = real(scalar(left[j] * up[j] * right[j]) / scalar(left[j] * traced[j] * right[j]))
+            # no finite probability (the traced norm of the PEPS is zero or not finite): no preference, the field stays 0
+            isfinite(m) || continue
+            h[row_major_site(i, j, Ly)] = clamp(log(max(m, 0.0) / max(1 - m, 0.0)) / 2, -LARGEST_PEPS_FIELD, LARGEST_PEPS_FIELD)
+        end
+    end
+    return h
+end
+
+"""
+    prepare_sampling!(trial_state, peps; field=trial_state.peps_field)
+
+Prepares the trial state for drawing samples together with `peps`, once after the parameters of the two have
+changed. A [`GutzwillerProjectedState`](@ref) builds the start data of its sweeps here: with the field of the PEPS in
+them (`field=true`), without a field (`field=false`), or with a given field. A given field has one value per site, in
+the order in which `get_sample` draws the sites, as [`peps_field`](@ref) returns it. Other trial states need no
+preparation.
+
+Without this call the state draws without the field: `get_sample` then builds the start data when it first needs them.
+"""
+prepare_sampling!(::AbstractTrialState, peps; kwargs...) = nothing
+prepare_sampling!(state::FrozenTrialState, peps; kwargs...) = prepare_sampling!(state.state, peps; kwargs...)
+function prepare_sampling!(state::GutzwillerProjectedState, peps::AbstractPEPS; field::Union{Bool,AbstractVector{<:Real}}=state.peps_field)
+    h = field === true ? peps_field(peps) : field === false ? nothing : field
+    set_sweep_start!(state, _sampling_order(peps), h)
+    return nothing
+end
+
 # generates a sample of a given peps along with pc and the top environments
 #= 
     The sample has column-major ordering: S = [s1 s3; s2 s4] 
@@ -214,11 +293,7 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
     env_top = Array{Environment}(undef, size(peps, 1)-1)
     sites = siteinds(peps)
     ρ_r = ITensor()
-    sampling_order = [
-        col_major_site(i, j, size(peps, 1))
-        for i in 1:size(peps, 1) for j in 1:size(peps, 2)
-    ]
-    trial_sampling_cache = _direct_sampling_cache(trial_state, sampling_order)
+    trial_sampling_cache = _direct_sampling_cache(trial_state, _sampling_order(peps))
     
     logpc = 0
     # we loop through every row (This uses row-major ordering)

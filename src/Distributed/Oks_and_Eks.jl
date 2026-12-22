@@ -101,6 +101,7 @@ function generate_Oks_and_Eks_singlethread(peps::AbstractPEPS, ham_op::TensorOpe
 
         @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps 
         
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread(peps, ham_op, sample_nr; trial_state=trial_state, timer=timer, kwargs...)
     end
 

@@ -44,6 +44,7 @@ function generate_Eks_singlethread(peps::AbstractPEPS, ham_op::TensorOperatorSum
         # Update the double-layer environment once per call
         @timeit timer "double_layer_envs" update_double_layer_envs!(peps)
 
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return Eks_singlethread(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs...)
     end
     return Eks_
@@ -96,6 +97,7 @@ function generate_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperatorSum; ti
         if reset_double_layer
             @timeit timer "double_layer_envs" update_double_layer_envs!(peps)
         end
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return Eks_threaded(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs...)
     end
     return Eks_
@@ -165,6 +167,7 @@ function generate_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperatorSum; t
         end
 
         @timeit timer "double_layer_envs" update_double_layer_envs!(peps)        
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Eks_multiproc" Eks_multiproc(peps, ham_op, sample_nr; timer, trial_state=trial_state, kwargs...)
     end
     function Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; kwargs2...)
@@ -176,6 +179,7 @@ function generate_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperatorSum; t
             kwargs_merged = merge(kwargs, kwargs2)
             kwargs = kwargs_merged
         end
+        prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Eks_multiproc" Eks_multiproc(peps_, ham_op, sample_nr; timer, trial_state=trial_state, kwargs...)
     end
 

@@ -12,6 +12,7 @@ function generate_Oks_and_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperat
         write!(peps, Θ[1:(length(Θ)-length(Parameters(trial_state)))])
         write!(trial_state, Θ[(length(Θ)-length(Parameters(trial_state))+1):end])
         @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs...)
     end
 
@@ -24,6 +25,7 @@ function generate_Oks_and_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperat
         if length(kwargs2) > 0
             kwargs = merge(kwargs, kwargs2)
         end
+        prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps_, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs...)
     end
     return Oks_and_Eks_

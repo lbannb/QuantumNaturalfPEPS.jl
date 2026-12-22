@@ -13,6 +13,7 @@ function generate_Oks_and_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperato
         if reset_double_layer
             @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps
         end
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return Oks_and_Eks_threaded(peps, ham_op, sample_nr; trial_state=trial_state, timer, kwargs...)
     end
     function Oks_and_Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; reset_double_layer=false, kwargs2...)
@@ -25,6 +26,7 @@ function generate_Oks_and_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperato
             kwargs = merge(kwargs, kwargs2)
         end
 
+        prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
         return Oks_and_Eks_threaded(peps_, ham_op, sample_nr; trial_state = trial_state, timer, kwargs...)
     end
     return Oks_and_Eks_

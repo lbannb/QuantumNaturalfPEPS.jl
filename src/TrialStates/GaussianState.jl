@@ -587,7 +587,7 @@ end
     GaussianSchurSamplingCache(GS::GaussianState; order=1:GS.N)
 
 Direct-sampling cache for the occupations of a Gaussian state, measured one site at a time in `order`
-(the counterpart of `ProjectedGaussianSchurCache` for Gutzwiller-projected states).
+(the counterpart of `GutzwillerSamplingCache` for Gutzwiller-projected states).
 
 With `det(2Γ_AA M_AA - I) = det(2Γ_AA + M_AA)`, the joint probability of `get_prob` for the measured sites `A`
 is `P(s_A) = sqrt|det(Γ_AA + M_AA/2)|`. By the Schur complement, the next site `t` has the conditional probability

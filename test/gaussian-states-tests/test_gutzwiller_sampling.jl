@@ -274,7 +274,7 @@ get_fock_index(spin_configuration) = sum(1 << (2 * (site - 1) + spin) for (site,
 
 #=
     The tilted parent, from which the state draws.
-    `covariance_matrix` of the state is its covariance matrix in the Majorana basis, in the convention of `Γ` of a
+    `_tilted_covariance_matrix` gives its covariance matrix in the Majorana basis, in the convention of `Γ` of a
     GaussianState: the mode m has the Majorana modes 2m-1 and 2m, and Γ[2m-1, 2m] = 1/2 - n_m with the mean number
     n_m of partons in the mode.
 =#
@@ -552,8 +552,8 @@ parents = (
         @test maximum(abs, get_partons_per_site(H_BdG_func(η, 2N)) .- 1) > 0.2
 
         # The state draws from the tilted parent. It is a Gaussian state again, and it has exactly one parton per site.
-        @test maximum(abs, imag.(state.covariance_matrix)) < 1e-12
-        covariance_matrix = real.(state.covariance_matrix)
+        @test maximum(abs, imag.(QuantumNaturalfPEPS._tilted_covariance_matrix(state.parent, state.tilt))) < 1e-12
+        covariance_matrix = real.(QuantumNaturalfPEPS._tilted_covariance_matrix(state.parent, state.tilt))
         @test covariance_matrix ≈ -transpose(covariance_matrix)
         @test (2 * covariance_matrix)^2 ≈ -I # the covariance matrix of a pure Gaussian state
         @test maximum(abs, get_partons_per_site_from_covariance(covariance_matrix) .- 1) < 1e-8
@@ -815,24 +815,23 @@ parents = (
         H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing)
         fast_state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2, partners_per_site)
         @test fast_state.parent isa QuantumNaturalfPEPS.ParticleHoleParent
-        @test QuantumNaturalfPEPS._proposal(fast_state, order) isa QuantumNaturalfPEPS.GutzwillerProposal
+        @test QuantumNaturalfPEPS._direct_sampling_cache(fast_state, order) isa QuantumNaturalfPEPS.ParticleHoleSamplingCache
 
         # With the staggered field the parent does not conserve Sz, so the state takes the general route.
         H_BdG_func_with_field, _ = get_parton_hamiltonian(Lx, Ly; pairing, staggered_field=0.5)
         state_with_field = get_projected_state(H_BdG_func_with_field, η, N)
         @test state_with_field.parent isa general_parent_type
-        @test QuantumNaturalfPEPS._proposal(state_with_field, order) isa QuantumNaturalfPEPS.MajoranaGutzwillerProposal
+        @test QuantumNaturalfPEPS._direct_sampling_cache(state_with_field, order) isa QuantumNaturalfPEPS.MajoranaSamplingCache
 
         # The general route also holds for a parent that conserves Sz. The second state is the same as the first, but
-        # its parent is built for the general route, and with it the covariance matrix from which the samples are drawn.
+        # its parent is built for the general route.
         general_state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2, partners_per_site)
         H_BdG = Matrix(H_BdG_func(η, 2N))
         general_state.parent = pairing ?
             QuantumNaturalfPEPS._paired_parent(H_BdG, N, general_state.gap_tolerance) :
             QuantumNaturalfPEPS._slater_parent(H_BdG[1:2N, 1:2N], N, general_state.gap_tolerance)
-        general_state.covariance_matrix = QuantumNaturalfPEPS._tilted_covariance_matrix(general_state.parent, general_state.tilt)
         @test general_state.parent isa general_parent_type
-        @test QuantumNaturalfPEPS._proposal(general_state, order) isa QuantumNaturalfPEPS.MajoranaGutzwillerProposal
+        @test QuantumNaturalfPEPS._direct_sampling_cache(general_state, order) isa QuantumNaturalfPEPS.MajoranaSamplingCache
 
         # the amplitudes of all spin configurations with Sz = 0 agree up to one common phase
         all_configurations = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1] # as vectors over the sites
