@@ -18,6 +18,7 @@ using Test
           covariance matrix Γ of the returned state with Wick's theorem (get_particle_number_wick,
           get_cdw_order_param_wick, get_nn_density_corr_wick), which is exact for a Gaussian state, and compared
           with the exact values of the two limits.
+        - The local energy is sampled: the state is an eigenstate in both limits, so every sample must give the exact energy.
         - The same three observables are also sampled once per limit (with a constant D=1 PEPS, so the joint state is
           the Gaussian state alone) and compared with their values from Γ. At U=0 the state is not an eigenstate of
           M^2 or of the density correlator, so these sampled values have a statistical error.
@@ -169,7 +170,9 @@ using Test
             So the exact energy is only reached if the Fock term has the right size and sign.
             Without the Fock term the lowest energy would be -t - U/2 + U/4.
 
-    We also test the case t=U=1 where the ground state is not a Gaussian state and we check the joint sampling starting from the optmial mean-field solution.
+    We also test the case t=U=1 where the ground state is not a Gaussian state, with the joint optimization of a PEPS and
+    the optimal mean-field solution. The reference is DMRG on the 3x4 lattice. The exact energy of the final state is the sum
+    over all configurations of its parity, with H as a matrix that is built here (get_H_matrix).
 =#
 
 Random.seed!(1234)
@@ -211,10 +214,8 @@ function get_nn_density_corr_wick(Γ, Lx, Ly)
     return sum(real(C[a, a]) * real(C[b, b]) - abs2(C[a, b]) + abs2(F[a, b]) for (a, b) in bonds) / length(bonds)
 end
 
-# The exact nearest-neighbor density correlator at U=0 without zero levels (see the comment at the top):
-# all negative levels of the hopping matrix h are filled, and C projects onto them.
-# h is built by hand: -t on every bond, with the sign (-1)^x on the bonds along y for π-flux hopping.
-function get_nn_density_corr_free_fermions(Lx, Ly, t, hopping)
+# The hopping matrix h, built by hand: -t on every bond, with the sign (-1)^x on the bonds along y for π-flux hopping.
+function get_hopping_matrix(Lx, Ly, t, hopping)
     site(i, j) = QuantumNaturalfPEPS.col_major_site(i, j, Lx)
     h = zeros(Lx * Ly, Lx * Ly)
     for j in 1:Ly, i in 1:Lx
@@ -225,11 +226,48 @@ function get_nn_density_corr_free_fermions(Lx, Ly, t, hopping)
             h[site(i, j), site(i, j + 1)] = h[site(i, j + 1), site(i, j)] = hopping == :pi_flux ? -t * (-1)^i : -t
         end
     end
-    levels, orbitals = eigen(Symmetric(h))
+    return h
+end
+
+# The exact nearest-neighbor density correlator at U=0 without zero levels (see the comment at the top):
+# all negative levels of the hopping matrix h are filled, and C projects onto them.
+function get_nn_density_corr_free_fermions(Lx, Ly, t, hopping)
+    levels, orbitals = eigen(Symmetric(get_hopping_matrix(Lx, Ly, t, hopping)))
     filled_orbitals = orbitals[:, levels .< 0]
     C = filled_orbitals * filled_orbitals'
     bonds = get_nn_bond_modes(Lx, Ly)
     return sum(C[a, a] * C[b, b] - C[a, b]^2 for (a, b) in bonds) / length(bonds)
+end
+
+# All configurations n (occupations 0 or 1, in column-major order) with an even (0) or odd (1) number of particles
+get_parity_configurations(N, parity) = [collect(n) for n in Iterators.product(fill(0:1, N)...) if sum(n) % 2 == parity]
+
+# H as a matrix between these configurations. The state of n is the product of the c†_a of the occupied modes in
+# ascending order, so a hop between the modes a < b gives a factor -1 for every occupied mode between them.
+function get_H_matrix(Lx, Ly, t, U, hopping, configurations)
+    h = get_hopping_matrix(Lx, Ly, t, hopping)
+    index = Dict(n => i for (i, n) in enumerate(configurations))
+    H = zeros(length(configurations), length(configurations))
+    for (i, n) in enumerate(configurations), (a, b) in get_nn_bond_modes(Lx, Ly) # a < b
+        H[i, i] += U * (n[a] * n[b] - (n[a] + n[b]) / 2)
+        if n[a] != n[b]
+            hopped = copy(n)
+            hopped[a], hopped[b] = n[b], n[a]
+            H[index[hopped], i] += h[a, b] * (-1)^sum(n[a+1:b-1])
+        end
+    end
+    return Symmetric(H)
+end
+
+# the exact energy of the joint state, from all configurations
+function get_exact_energy(peps, trial_state, configurations, H)
+    logψs = Vector{ComplexF64}(undef, length(configurations))
+    Threads.@threads for i in eachindex(configurations)
+        n = configurations[i]
+        logψs[i] = first(QuantumNaturalfPEPS.get_logψ_and_envs(peps, reshape(n, size(peps)))) + log(complex(QuantumNaturalfPEPS.get_amplitude(trial_state, n)))
+    end
+    ψ = normalize(exp.(logψs .- maximum(real, logψs)))
+    return real(dot(ψ, H * ψ))
 end
 
 # A PEPS tensor with all entries 1. With bond dimension 1 the PEPS then has the same amplitude for every configuration,
@@ -291,22 +329,20 @@ function run_hubbard_test(Lx, Ly, t, U; nruns=10, nsamples_measure=1000, gradtol
             # one sublattice is filled (holds for even N), so no bond has a particle on both of its sites
             N / 2, N^2 / 4, 0.0
         else
-            # U=0: N_negative + k particles and ⟨M^2⟩ = N_negative + k for k = 0 or 1 filled zero levels.
-            # For k ≥ 2 there is no exact value of ⟨M^2⟩.
+            # U=0: N_negative + k particles and ⟨M^2⟩ = N_negative + k for k = 0 or 1 filled zero levels. Without zero
+            # levels k = 0. With zero levels the test is run in the odd sector, where k = 1 (see the comment at the top).
             # ε are the levels from the energy above. For both hoppings a level is zero exactly when its entry in ε is zero.
             N_zero = count(e -> abs(e) < 1e-12, ε)
             N_negative = (N - N_zero) ÷ 2 # the levels come in pairs ±ε, so half of the nonzero ones are negative
-            N_filled_zero = round(Int, N_particles - N_negative)
-            @test N_filled_zero in (0, 1)
+            N_filled_zero = N_zero == 0 ? 0 : 1
             # The density correlator has an exact value only without zero levels. With a filled zero level it depends
             # on which one is filled, so it is not tested then.
             nn_density_corr_free = N_zero == 0 ? get_nn_density_corr_free_fermions(Lx, Ly, t, hopping) : nothing
             N_negative + N_filled_zero, N_negative + N_filled_zero, nn_density_corr_free
         end
-        @test isapprox(N_particles, N_particles_exact; atol=1e-13) # at U=0 this also says that it is a whole number
-        # Default tolerance of ≈ (relative, √eps ≈ 1.5e-8): the value is a sum of N^2 terms, so its rounding error
-        # grows with N^2, and the nearest wrong value is a whole number away.
-        @test CDW_order_param ≈ CDW_order_param_exact
+        @test isapprox(N_particles, N_particles_exact; atol=1e-13)
+        # the value is a sum of N^2 terms: rounding error of up to N^2 * eps() relative to its size
+        @test isapprox(CDW_order_param, CDW_order_param_exact; rtol=N^2 * eps())
         if nn_density_corr_exact !== nothing
             @test isapprox(nn_density_corr, nn_density_corr_exact; atol=1e-13)
         end
@@ -316,6 +352,10 @@ function run_hubbard_test(Lx, Ly, t, U; nruns=10, nsamples_measure=1000, gradtol
     # Gaussian state alone): the sampled value has to agree with the exact value from Γ within 3 standard errors.
     # This also holds with filled zero levels, as both values belong to the same state.
     peps = PEPS(hilbert; bond_dim=1, tensor_init=constant_peps_tensor)
+    # The local energy: the state is an eigenstate, so every sample gives the exact energy, up to the rounding error of a
+    # sum over all terms of H.
+    E_loc, _ = QuantumNaturalfPEPS.get_ExpectationValue(peps, Hubbard_ham; trial_state=GS, it=nsamples_measure)
+    @test maximum(abs, E_loc[:, 1] .- E_exact) <= length(ITensors.terms(Hubbard_ham)) * eps() * abs(E_exact)
     observables = (
         (QuantumNaturalfPEPS.build_Ntot_op(Lx, Ly), get_particle_number_wick(GS.Γ)),             # total particle number
         (QuantumNaturalfPEPS.build_M_cdw2_op(Lx, Ly), get_cdw_order_param_wick(GS.Γ, Lx, Ly)),   # CDW order parameter M^2
@@ -330,25 +370,90 @@ function run_hubbard_test(Lx, Ly, t, U; nruns=10, nsamples_measure=1000, gradtol
     end
 end
 
-# An operator (OpSum on the sites (i, j)) as an MPO for DMRG. DMRG needs the sites in one line, so the site (i, j)
-# becomes the site col_major_site(i, j, Lx) of the chain vec(hilbert).
+# An operator (OpSum on the sites (x, y)) as an MPO for DMRG. DMRG needs the sites in one line, so the site (x, y)
+# becomes the site col_major_site(x, y, Lx) of the chain vec(hilbert).
 function get_mpo(operator, hilbert)
-    Lx = size(hilbert, 1)
     operator_chain = ITensors.OpSum()
     for term in ITensors.terms(operator)
         factors = ITensors.terms(ITensors.argument(term))
-        names_and_sites = Tuple(Iterators.flatten((ITensors.which_op(factor), QuantumNaturalfPEPS.col_major_site(ITensors.site(factor)..., Lx)) for factor in factors))
+        names_and_sites = Tuple(Iterators.flatten((ITensors.which_op(factor), QuantumNaturalfPEPS.col_major_site(ITensors.site(factor)..., size(hilbert, 1))) for factor in factors))
         operator_chain .+= (ITensors.coefficient(term), names_and_sites...)
     end
     return MPO(operator_chain, vec(hilbert))
 end
 
+# The exact ground state energy and the ground state from DMRG. The bond dimension is not limited: 2^(N/2) is the largest
+# one that a chain of N sites needs. On the 3×4 lattice the energy agrees with exact diagonalization to 1e-13.
+function get_ground_state(hamiltonian, hilbert)
+    maxdim = 2^(length(hilbert) ÷ 2)
+    return dmrg(get_mpo(hamiltonian, hilbert), random_mps(vec(hilbert); linkdims=10); nsweeps=20, maxdim, cutoff=1e-10, outputlevel=0)
+end
+
+# The mean-field Hamiltonian without pairing for a fixed number of particles, as BdG matrix. η: one on-site term per site, then one
+# hopping per bond. The Gaussian state fills the levels below zero, so the zero of energy is put in the middle between the highest
+# filled and the lowest empty level. The amplitudes do not depend on it, so nothing in the optimization would keep a level away
+# from zero, and a level that passes through zero changes the number of particles.
+function build_fixed_particle_number_H_BdG(η, N, bonds, n_particles)
+    build(on_site) = QuantumNaturalfPEPS.build_H_BdG_from_bonds([on_site; η[N+1:end]; zeros(length(bonds))], N, bonds)
+    levels = eigvals(Hermitian(build(η[1:N])[1:N, 1:N]))
+    return build(η[1:N] .- (levels[n_particles] + levels[n_particles+1]) / 2)
+end
+
+# The optimal Gaussian state as starting point for the joint optimization, and its parity. The optimization changes it in place.
+# If the mean field breaks a symmetry of the Hamiltonian (uniform hopping: two charge density waves that are mirror images), all
+# symmetry-broken states are returned and the trial state is their superposition.
+# The mean field has no pairing, so the pairing parameters (the last ones, one per bond) are left out. The sampling noise of the
+# optimization would switch them on, and the state would get a weight on other particle numbers than the ground state.
+# The check that they are zero makes sure that nothing is lost by leaving them out.
 # nstarts: random starts of the mean-field optimization per parity sector. With few starts a second symmetry-broken
 #   state can be missed (with 5 starts in about 1 of 13 calls on the 3x4 lattice).
-function run_hubbard_test_joint_optimization(Lx, Ly, t, U; nsamples=500, maxiter_joint=100, bdim=2, nsamples_measure=1000, gradtol=1e-8, maxiter=500, hopping=:uniform, verbosity=0, nstarts=20)
+function get_joint_trial_state(hamiltonian, Lx, Ly; gradtol, maxiter, nstarts)
+    GSs, _ = QuantumNaturalfPEPS.get_optimal_gaussian_state(hamiltonian, Lx, Ly; gradtol, maxiter, nstarts, return_all_symmetry_broken_states=true)
+    bonds = QuantumNaturalfPEPS.mean_field_bonds(QuantumNaturalfPEPS.decouple_Hamiltonian_into_mf_channels(hamiltonian, Lx, Ly)...)
+    states = map(GSs) do GS
+        η, pairings = GS.η[1:end-length(bonds)], GS.η[end-length(bonds)+1:end]
+        @test all(pairing -> abs(pairing) < 1e-6, pairings)
+        n_particles = round(Int, get_particle_number_wick(GS.Γ))
+        H_BdG_func = (η, N) -> build_fixed_particle_number_H_BdG(η, N, bonds, n_particles)
+        return QuantumNaturalfPEPS.GaussianState(H_BdG_func, Lx * Ly; η, parity_sector=GS.parity_sector)
+    end
+    trial_state = length(states) == 1 ? states[1] : QuantumNaturalfPEPS.GaussianSuperposition(states, hamiltonian, Lx, Ly)
+    return trial_state, states[1].parity_sector
+end
+
+# The settings of the joint optimization for each hopping, one call of evolve per line. shift is the regularization of the metric.
+# Its noise falls with the number of samples, hence shift = 0.05 / nsamples. The uniform case needs a smaller one to come close
+# enough to the ground state, but a larger one in the first steps.
+# The small steps at the end remove the noise of the samples and repair a jump.
+const JOINT_STEPS = (
+    uniform=(
+        (nsamples=5000, maxiter=20, lr=0.1, shift=3e-5),
+        (nsamples=5000, maxiter=110, lr=0.15, shift=5e-6),
+        (nsamples=5000, maxiter=20, lr=0.03, shift=5e-6),
+    ),
+    pi_flux=(
+        (nsamples=5000, maxiter=80, lr=0.1, shift=1e-5),
+        (nsamples=5000, maxiter=20, lr=0.03, shift=1e-5),
+    ),
+)
+
+function run_hubbard_test_joint_optimization(t, U;
+    hopping=:uniform,
+    lattice=(3, 4),
+    joint_steps=JOINT_STEPS[hopping],
+    bdim=4,
+    nsamples_measure=1000,
+    gradtol=1e-8,
+    maxiter=500,
+    nstarts=20,
+    verbosity=0,
+)
+    Lx, Ly = lattice
     hilbert = ITensors.siteinds("Fermion", Lx, Ly)
-    # a PEPS close to the uniform product state, so that the joint state starts close to the trial state
-    peps = QuantumNaturalfPEPS.near_uniform_peps(hilbert; bond_dim=bdim)
+    # A PEPS close to the uniform product state, so that the joint state starts close to the trial state.
+    # contract_dim: bdim^2 contracts the PEPS exactly on the 3x4 lattice. With the default 3 bdim the energy would be wrong by
+    # 8e-8 for bdim = 4, and single local energies near the ground state by 1e-3.
+    peps = QuantumNaturalfPEPS.near_uniform_peps(hilbert; bond_dim=bdim, contract_dim=bdim^2)
 
     Hubbard_ham = begin
         if hopping == :uniform
@@ -361,61 +466,45 @@ function run_hubbard_test_joint_optimization(Lx, Ly, t, U; nsamples=500, maxiter
         
     end
 
-    # dmrg for exact energy
-    H = get_mpo(Hubbard_ham, hilbert)
-    psi0 = random_mps(vec(hilbert); linkdims=10)
-    nsweeps = 20
-    maxdim = 2^((Lx * Ly) ÷ 2) # take maximal bond dimension as we only do small systems (÷ rounds down for an odd number of sites)
-    cutoff = 1E-10
-    E_exact, psi_exact = dmrg(H, psi0; nsweeps, maxdim, cutoff, outputlevel=verbosity)
+    E_exact, ψ_exact = get_ground_state(Hubbard_ham, hilbert)
 
-    # get the optimal Gaussian state as starting point for the joint optimization. The optimization changes it in place.
-    # If the mean field breaks a symmetry of the Hamiltonian (uniform hopping on the 3x4 lattice: two charge density
-    # waves that are mirror images), all symmetry-broken states are returned and the trial state is their superposition.
-    # Otherwise there is one state, and the superposition is this state.
-    GSs, _ = QuantumNaturalfPEPS.get_optimal_gaussian_state(Hubbard_ham, Lx, Ly; gradtol=gradtol, maxiter=maxiter, nstarts=nstarts, return_all_symmetry_broken_states=true)
-    
-    trial_state = if length(GSs) == 1
-        GSs[1]
-    else
-        QuantumNaturalfPEPS.GaussianSuperposition(GSs, Hubbard_ham, Lx, Ly)
-    end
+    trial_state, parity = get_joint_trial_state(Hubbard_ham, Lx, Ly; gradtol, maxiter, nstarts)
 
-    # run the joint optimization starting from the optimal Gaussian state
-    integrator = QuantumNaturalGradient.Euler(lr=0.05)
-
-    # all parameters in one vector: first the ones of the PEPS, then the mean-field parameters of the Gaussian states
-    Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, Hubbard_ham; trial_state=trial_state, threaded=true)
+    # Run the joint optimization starting from the optimal Gaussian state. AdaptiveEuler: Euler steps in which the
+    # log-derivatives of the PEPS and of the Gaussian state (GS) are each measured in their own unit.
+    # All parameters are in one vector: first the ones of the PEPS, then the mean-field parameters of the Gaussian states.
+    # resample=true moves every sample by one term of H and gives it the exact weight. Configurations with a small amplitude
+    # and a large local energy, which dominate the force near the ground state, are then drawn more often.
+    Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, Hubbard_ham; trial_state=trial_state, threaded=true, resample=true)
     n_peps_params = length(QuantumNaturalGradient.Parameters(peps).obj)
     θ = vcat(vec(QuantumNaturalGradient.Parameters(peps).obj), QuantumNaturalfPEPS.Parameters(trial_state))
 
-    loss_value, trained_θ, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, θ;
-            integrator,
-            verbosity=verbosity,
-            sample_nr=nsamples,
-            maxiter=maxiter_joint,
-    )
-    energy_error = sqrt(misc["history"].var_energy[end] / nsamples)
-    atol = max(1e-13, 3 * energy_error) # 3 standard errors of the sampled energy
-    @test isapprox(loss_value, E_exact; atol=atol) # 3 standard errors of the sampled energy
+    for (; nsamples, maxiter, lr, shift) in joint_steps
+        _, θ, _ = QuantumNaturalGradient.evolve(Oks_and_Eks, θ; integrator=QuantumNaturalGradient.AdaptiveEuler(; lr, shift), verbosity, sample_nr=nsamples, maxiter)
+    end
 
     # write the optimized parameters into the PEPS and the trial state
-    QuantumNaturalfPEPS.write!(peps, trained_θ[1:n_peps_params])
-    QuantumNaturalfPEPS.write!(trial_state, trained_θ[n_peps_params+1:end])
+    QuantumNaturalfPEPS.write!(peps, θ[1:n_peps_params])
+    QuantumNaturalfPEPS.write!(trial_state, θ[n_peps_params+1:end])
 
-    # other observables of the final state: sampled, and compared with their exact values in the DMRG ground state
+    # the exact energy of the final state against the ground state
+    configurations = get_parity_configurations(Lx * Ly, parity)
+    energy = get_exact_energy(peps, trial_state, configurations, get_H_matrix(Lx, Ly, t, U, hopping, configurations))
+    @info "Hubbard $(Lx)x$(Ly), $hopping hopping: exact energy above the ground state: $(energy - E_exact)"
+    @test isapprox(energy, E_exact; atol=5e-5)
+
+    # other observables of the final state: sampled, and compared with their exact values in the ground state
     observables = (
         QuantumNaturalfPEPS.build_Ntot_op(Lx, Ly),       # total particle number
         QuantumNaturalfPEPS.build_M_cdw2_op(Lx, Ly),     # CDW order parameter M^2
         QuantumNaturalfPEPS.build_nn_dd_corr_op(Lx, Ly), # density-density correlation of nearest neighbors
     )
     for observable in observables
-        O_exact = real(inner(psi_exact', get_mpo(observable, hilbert), psi_exact))
+        O_exact = real(inner(ψ_exact', get_mpo(observable, hilbert), ψ_exact))
         O, O_err, _ = QuantumNaturalfPEPS.weighted_mean_error(QuantumNaturalfPEPS.get_ExpectationValue(peps, observable; trial_state=trial_state, it=nsamples_measure)...)
         # 3 standard errors of the sampled value. If every sample gives the same value (the particle number), the
-        # standard error is zero. Then the accuracy of the exact value remains, which DMRG gives only to its cutoff.
-        atol = max(cutoff, 3 * O_err)
-        @test isapprox(O, O_exact; atol=atol) # 3 standard errors of the sampled value
+        # standard error is zero. Then the accuracy of the exact value from DMRG remains.
+        @test isapprox(O, O_exact; atol=max(1e-10, 3 * O_err))
     end
 end
 
@@ -435,7 +524,7 @@ end
     @testset "t=1.0, U=1.0" begin
         t, U = 1.0, 1.0
 
-        run_hubbard_test_joint_optimization(3, 4, t, U; verbosity=0)
+        run_hubbard_test_joint_optimization(t, U; verbosity=0)
     end
 end
 
@@ -454,7 +543,7 @@ end
 
     @testset "t=1.0, U=1.0" begin
         t, U = 1.0, 1.0
-        run_hubbard_test_joint_optimization(Lx, Ly, t, U; hopping=:pi_flux, verbosity=0)
+        run_hubbard_test_joint_optimization(t, U; hopping=:pi_flux, verbosity=0)
     end
 end
 
@@ -470,7 +559,7 @@ end
             GS, E_GS = QuantumNaturalfPEPS.get_optimal_gaussian_state(Hubbard_ham, Lx, Ly)
 
             # the ground state has one particle and the energy -t - U/2 (without the Fock term: -t - U/2 + U/4)
-            @test E_GS ≈ -t - U / 2
+            @test isapprox(E_GS, -t - U / 2; atol=1e-13)
             @test GS.parity_sector == 1
         end
     end
