@@ -58,13 +58,17 @@ using Test
     sites are then far apart on the lattice. The package contracts the PEPS exactly for these terms (it says so in a
     warning), which costs nothing for bond dimension 1.
 
-    Two tests:
+    Three tests:
     1. The projected Fermi sea is the exact ground state: every sample has the local energy E_0 (2.2.5), and the
        effective share of the samples is close to 1.
-    2. Optimization of the projected parton state: the hoppings start perturbed, so the start is not the ground
-       state. Only the hoppings are optimized. Tested against the analytic values of the ground state, within
+    2. The log-derivatives, for perturbed hoppings: the slope of the energy that follows from them, against finite
+       differences of the exact energy (all configurations, with H as a matrix that is built here). Test 3 cannot see
+       wrong log-derivatives: a common factor in them only changes the step size, and the ground state is an eigenstate,
+       where also a wrong step can end.
+    3. Optimization of the projected parton state: the hoppings start perturbed, so the start is not the ground
+       state. Only the hoppings are optimized, by sampling. The exact energy of the final state (all configurations)
+       must agree with (2.2.5) to 1e-10. Tested against the analytic values of the ground state, within
        3 standard errors of the sampled value:
-       - the energy                                                (2.2.5),
        - the total Sz, which is 0 for every sample                 (2.2.30),
        - the sum of Sz_α Sz_β over the neighbours of the ring      (Stéphan and Pollmann, Eqs. (5) to (7)),
        - the sum of S_α·S_β over the second neighbours of the ring (the same, times 3 because of (2.2.30)),
@@ -171,6 +175,10 @@ function get_constant_peps(N)
     return PEPS(hilbert; bond_dim=1, tensor_init=constant_peps_tensor)
 end
 
+# The start of the tests away from the ground state: every hopping is changed by up to half of its size. The hoppings keep
+# their sign, so the Fermi sea stays a closed shell, but the projected state is no longer the ground state.
+get_perturbed_hoppings(N; largest_relative_change=0.5) = -(1 .+ largest_relative_change .* (2 .* rand(N) .- 1))
+
 # The projected Fermi sea is the exact ground state.
 function run_haldane_shastry_test(N; nsamples_measure=200)
     peps = get_constant_peps(N)
@@ -180,24 +188,69 @@ function run_haldane_shastry_test(N; nsamples_measure=200)
     E_loc, importance_weights = QuantumNaturalfPEPS.get_ExpectationValue(peps, hamiltonian_haldane_shastry(N); trial_state, it=nsamples_measure)
     energy, _, _, n_effective = QuantumNaturalfPEPS.weighted_mean_error(E_loc, importance_weights)
 
-    # an exact eigenstate has the same local energy for every sample
     @test maximum(abs, E_loc[:, 1] .- E_exact) < 1e-10
     @test isapprox(energy, E_exact; atol=1e-10)
-    # the direct sampling of the projected state draws almost exactly from the state
+    # The direct sampling of the projected state draws almost exactly from the state. This is a statement on its
+    # efficiency, not on a value: measured between 0.989 (N = 18) and 0.995 (N = 10).
     @test n_effective / nsamples_measure > 0.98
 end
 
+# all configurations of the ring with Sz = 0 on the 2 × N/2 lattice
+get_configurations(N) = [reshape(collect(S), 2, N ÷ 2) for S in Iterators.product(fill(0:1, N)...) if sum(S) == N ÷ 2]
+
+# the exact amplitudes of a state for these configurations, and its exact energy with the matrix H
+get_ψ(trial_state, configurations) = [real(QuantumNaturalfPEPS.get_amplitude(trial_state, vec(S))) for S in configurations]
+get_exact_energy(ψ, H) = dot(ψ, H * ψ) / dot(ψ, ψ)
+
+# The Hamiltonian (2.2.1) as a matrix between the configurations with Sz = 0 (up spin 0, down spin 1, in the order of the
+# sites of the lattice): S_α·S_β = Sz_α Sz_β + 1/2 (S+_α S-_β + S-_α S+_β).
+function get_haldane_shastry_matrix(N, configurations)
+    index = Dict(S => i for (i, S) in enumerate(configurations))
+    matrix = zeros(length(configurations), length(configurations))
+    for (i, S) in enumerate(configurations), α in 1:N, β in α+1:N
+        exchange = (2π / N)^2 / abs2(get_unit_circle_site(α, N) - get_unit_circle_site(β, N))
+        a, b = get_ring_coordinates(α, N), get_ring_coordinates(β, N)
+        matrix[i, i] += (S[a...] == S[b...] ? 1 : -1) * exchange / 4
+        if S[a...] != S[b...]
+            exchanged = copy(S)
+            exchanged[a...], exchanged[b...] = S[b...], S[a...]
+            matrix[index[exchanged], i] += exchange / 2
+        end
+    end
+    return matrix
+end
+
+# The log-derivatives O_k(S) = ∂ log ψ(S) / ∂η_k of the package give the slope of the energy, ∂E/∂η_k = 2 <O_k (E_loc - E)>.
+function run_haldane_shastry_test_log_derivatives(N)
+    configurations = get_configurations(N)
+    H = get_haldane_shastry_matrix(N, configurations)
+    hoppings = get_perturbed_hoppings(N)
+    trial_state = get_projected_parton_state(N; hoppings)
+    get_energy(η) = (QuantumNaturalfPEPS.write!(trial_state, η); get_exact_energy(get_ψ(trial_state, configurations), H))
+
+    ψ = get_ψ(trial_state, configurations)
+    Oks = reduce(hcat, QuantumNaturalfPEPS.get_Ok(trial_state, S, zeros(N)) for S in configurations)
+    slope = 2 * Oks * (ψ .* (H * ψ - get_energy(hoppings) * ψ)) / dot(ψ, ψ)
+    for k in 1:N
+        expected, atol = get_finite_difference(x -> get_energy(hoppings .+ x .* (1:N .== k)))
+        @test isapprox(slope[k], expected; atol)
+    end
+end
+
+# The derivative of f at 0 from the five-point formula, whose error falls with the fourth power of the step. With the
+# double step the error is 16 times larger, so the difference between the two results is an upper bound for it.
+function get_finite_difference(f; step=0.01)
+    difference(h) = (8 * (f(h) - f(-h)) - (f(2h) - f(-2h))) / 12h
+    return difference(step), abs(difference(step) - difference(2step))
+end
+
 # Optimization of the hoppings of the projected parton state, from perturbed hoppings to the ground state.
-function run_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=60, nsamples_measure=2000, verbosity=0)
+function run_haldane_shastry_test_parton_optimization(N; nsamples=250, maxiter=200, nsamples_measure=2000, verbosity=0)
     peps = get_constant_peps(N)
     haldane_shastry_ham = hamiltonian_haldane_shastry(N)
     E_exact = get_energy_haldane_shastry(N)
 
-    # The start: every hopping is changed by up to half of its size. The hoppings keep their sign, so the Fermi sea
-    # stays a closed shell, but the projected state is no longer the ground state.
-    largest_relative_change = 0.5
-    hoppings = -(1 .+ largest_relative_change .* (2 .* rand(N) .- 1))
-    trial_state = get_projected_parton_state(N; hoppings)
+    trial_state = get_projected_parton_state(N; hoppings=get_perturbed_hoppings(N))
 
     # the PEPS is fixed, only the hoppings are optimized
     Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, haldane_shastry_ham; trial_state, threaded=true, fix_peps=true)
@@ -205,18 +258,25 @@ function run_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=6
     # it at all). The solver leaves out these directions: the eigenvalues of the metric below 1e-3 of the largest one.
     # With the default of the solver (1e-6) the sampling noise in these directions makes the optimization unstable.
     solver = QuantumNaturalGradient.EigenSolver(1e-3)
-    loss_value, trained_hoppings, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(QuantumNaturalfPEPS.Parameters(trial_state));
+    _, trained_hoppings, _ = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(QuantumNaturalfPEPS.Parameters(trial_state));
             integrator=QuantumNaturalGradient.Euler(lr=0.2),
             solver,
             verbosity=verbosity,
             sample_nr=nsamples,
             maxiter=maxiter,
     )
-    energy_error = sqrt(misc["history"].var_energy[end] / nsamples)
-    @test isapprox(loss_value, E_exact; atol=3 * energy_error) # 3 standard errors of the sampled energy
 
     # write the optimized hoppings into the parton state
     QuantumNaturalfPEPS.write!(trial_state, trained_hoppings)
+
+    # The exact energy of the final state against the ground state. Near the ground state a step of size lr leaves at most
+    # the share 1 - lr Δ of every excitation, with the gap Δ, and the square of it of the energy error. The gap of the ring
+    # is Δ = π^2 / (2N) (checked by exact diagonalization for N = 6 and N = 14). The start is at most
+    # W = (π^2 / 24) (2N + 4 / N) above E_0, the energy of the ferromagnet, the highest level. So for N = 14 and lr = 0.2
+    # at most (1 - lr Δ)^400 W = 2e-12 is left after 200 steps.
+    configurations = get_configurations(N)
+    energy = get_exact_energy(get_ψ(trial_state, configurations), get_haldane_shastry_matrix(N, configurations))
+    @test isapprox(energy, E_exact; atol=1e-10)
 
     # other observables of the final state: sampled, and compared with their analytic values in the ground state
     observables_and_exact_values = (
@@ -228,8 +288,8 @@ function run_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=6
     for (observable, O_exact) in observables_and_exact_values
         O, O_err, _ = QuantumNaturalfPEPS.weighted_mean_error(QuantumNaturalfPEPS.get_ExpectationValue(peps, observable; trial_state, it=nsamples_measure)...)
         # 3 standard errors of the sampled value. If every sample gives the same value (the total Sz), the standard
-        # error is zero. Then only the rounding of the sampled value remains.
-        atol = max(1e-10, 3 * O_err)
+        # error is zero. Then only the rounding of a sum over N sites remains.
+        atol = max(N * eps(), 3 * O_err)
         @test isapprox(O, O_exact; atol=atol)
     end
 end
@@ -262,6 +322,10 @@ with_logger(FirstOccurrenceLogger(current_logger())) do
             @testset "N=$N" for N in (10, 14, 18)
                 run_haldane_shastry_test(N)
             end
+        end
+
+        @testset "Haldane-Shastry model: log-derivatives of the projected parton state" begin
+            run_haldane_shastry_test_log_derivatives(10)
         end
 
         @testset "Haldane-Shastry model: optimization of the projected parton state" begin
