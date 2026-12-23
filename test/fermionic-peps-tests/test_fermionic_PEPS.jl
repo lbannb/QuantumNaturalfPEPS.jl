@@ -5,6 +5,9 @@ using QuantumNaturalGradient
 using LinearAlgebra
 using Random
 
+isdefined(@__MODULE__, :ExactReference) || include(joinpath(@__DIR__, "..", "peps-tests", "helpers", "exact_reference.jl"))
+using .ExactReference: get_annihilation_operators, relative_deviation, ROUNDING
+
 #= 
     This test file checks if the PEPS functions during the optimization work also for a PEPS with siteinds("Fermion", Lx, Ly). 
 =#
@@ -120,9 +123,10 @@ using Random
             hilbert = ITensors.siteinds("Fermion", 3, 3)
             peps = PEPS(hilbert; bond_dim=2)
             θ = vec(peps)
-            write!(peps, θ)
+            other_peps = PEPS(hilbert; bond_dim=2) # other parameters, so that write! has to do the work
+            write!(other_peps, θ)
             # after one vec -> write! -> vec circle the parameter vector must be bit-identical
-            @test vec(peps) == θ
+            @test vec(other_peps) == θ
         end
     end
 
@@ -311,7 +315,7 @@ using Random
 
             for _ in 1:20
                 S, logpc, _ = QuantumNaturalfPEPS.get_sample(peps)
-                @test isapprox(exp(logpc), amps[collect(vec(S))]^2 / Z; rtol=1e-8, atol=1e-12)
+                @test relative_deviation(exp(logpc), amps[collect(vec(S))]^2 / Z) < ROUNDING
             end
         end
     end
@@ -347,18 +351,12 @@ using Random
         ham = QuantumNaturalfPEPS.hamiltonian_hubbard(t, U, Lx, Ly)
         ham_op = QuantumNaturalGradient.TensorOperatorSum(ham, hilbert)
 
-        # full-string JW operators; mode 1 is the FASTEST index (Julia kron: last factor = fastest),
-        # matching the basis enumeration idx = 1 + Σ_n s_n 2^(n-1) below
-        Id2 = [1.0 0.0; 0.0 1.0]
-        Fm = [1.0 0.0; 0.0 -1.0]
-        cdag_loc = [0.0 0.0; 1.0 0.0] # |0⟩ -> |1⟩
-        n_loc = [0.0 0.0; 0.0 1.0]
-        site_op(op, n; strings=true) = reduce(kron, reverse([k == n ? op : (k < n && strings ? Fm : Id2) for k in 1:N]))
-
+        # full-string JW operators; mode 1 is the FASTEST index, matching the basis enumeration
+        # idx = 1 + Σ_n s_n 2^(n-1) below
         function H_hubbard_matrix(; strings=true)
-            Cd = [site_op(cdag_loc, n; strings) for n in 1:N]
-            C = [Matrix(transpose(Cdn)) for Cdn in Cd]
-            n_ops = [site_op(n_loc, n; strings=false) for n in 1:N]
+            C = get_annihilation_operators(N; strings)
+            Cd = transpose.(C)
+            n_ops = Cd .* C
             # bonds in column-major modes: vertical (adjacent modes, no string), horizontal (string)
             bonds = [(1, 2), (3, 4), (1, 3), (2, 4)]
             H = zeros(2^N, 2^N)
@@ -387,9 +385,7 @@ using Random
         end
 
         # the package's local energy must reproduce the fermionic reference for every S ...
-        for idx in 1:2^N
-            @test isapprox(Ek_pkg[idx], Hψ[idx] / ψvec[idx]; atol=1e-8, rtol=1e-8)
-        end
+        @test relative_deviation(Ek_pkg, Hψ ./ ψvec) < ROUNDING
         # ... and must NOT be explainable by the string-less (hardcore-boson) Hamiltonian
         Ek_jw = Hψ ./ ψvec
         Ek_ns = Hnsψ ./ ψvec
@@ -418,14 +414,15 @@ using Random
 
             χ = ψvec .* φvec # joint amplitude of the PEPS and the Gaussian trial state
             Hχ = H_jw * χ
+            Ek_joint = zeros(ComplexF64, 2^N)
             for idx in even
                 S = reshape(digits(idx - 1, base=2, pad=N), Lx, Ly)
                 logψ, env_top, env_down, _ = QuantumNaturalfPEPS.get_logψ_and_envs(peps, S)
                 # combined amplitude of the sample, exactly as Ok_and_Ek does before calling get_Ek
                 logψ += log(QuantumNaturalfPEPS.get_amplitude(GS, collect(vec(S))))
-                Ek = QuantumNaturalfPEPS.get_Ek(peps, ham_op, env_top, env_down, S, logψ; trial_state=GS)
-                @test isapprox(Ek, Hχ[idx] / χ[idx]; atol=1e-6, rtol=1e-6)
+                Ek_joint[idx] = QuantumNaturalfPEPS.get_Ek(peps, ham_op, env_top, env_down, S, logψ; trial_state=GS)
             end
+            @test relative_deviation(Ek_joint[even], Hχ[even] ./ χ[even]) < ROUNDING
         end
     end
 
