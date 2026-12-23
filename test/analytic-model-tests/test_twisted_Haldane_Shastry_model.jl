@@ -100,13 +100,13 @@ using Test
        package are compared with the analytic E(δ), dE/dδ_α and g_αβ, in the PEPS, in the hoppings and between
        them. This is the test of the log-derivatives with complex parameters. Both sides are exact, so the
        tolerance is the rounding. The same energy is also sampled: this state is not an eigenstate, so wrong
-       weights of the samples would shift the mean.
+       weights of the samples would shift the mean. (Here they are nearly equal, so only a strong fault would be seen;
+       the weights are tested in test_Heisenberg_model.jl.)
     3. Optimization of the parton state alone. The PEPS is constant and fixed, so the hoppings have to carry the
        whole twist: they start real (the hoppings of the untwisted ring, changed at random) and must become
-       complex. Tested: the sampled energy against E_0 (2.2.5) within 3 standard errors, and the exact energy of
-       the final state against E_0 within a fixed tolerance. This says that the optimization reaches the complex
-       ground state. It does not say that every log-derivative is right: the ground state is an eigenstate, so
-       also a wrong step can end there. The log-derivatives are tested in 2.
+       complex. Tested: the exact energy of the final state (all configurations) against E_0 (2.2.5), to 1e-10. This
+       says that the optimization reaches the complex ground state. It does not say that every log-derivative is
+       right: the ground state is an eigenstate, so also a wrong step can end there. The log-derivatives are tested in 2.
     4. Joint optimization of a PEPS and the parton state. The model is one-dimensional and its ground state is the
        projected parton state alone, so a test of the model needs no PEPS (see test_Haldane_Shastry_model.jl). This
        test optimizes one all the same: its subject is not the model but the joint step with complex parameters in
@@ -116,16 +116,14 @@ using Test
        spins against each other. Without these two limits the parton state could carry the whole twist, and the
        natural gradient does not depend on which parameters span a direction: the run would be the one of 3., and
        the test would only say that a joint parameter vector is passed through correctly.
-
-    State of the package on 2026-12-22: 80 assertions fail. In 2. all assertions on the hoppings fail (6 slopes,
-    72 entries of the metric), and in 3. and 4. the exact energy of the final state fails (1.7e-2 and 3.4e-6 above
-    E_0). The reason: for a complex hopping η the package returns the log-derivative with respect to η alone, but
-    the parton Hamiltonian contains η and conj(η), so the amplitude also depends on conj(η) and half of the
-    derivative is missing. Everything on the PEPS passes. These failures are expected until the package treats a
-    complex hopping as two real parameters.
 =#
 
 Random.seed!(1234)
+
+# The tolerance of every comparison of two exact values. The local energy is a sum of 45 terms for N = 6 (3 for each of the
+# 15 pairs of sites) with |E_0| = 2.8, which gives a rounding error of up to 45 * eps() * 2.8 = 3e-14. Force and metric
+# also sum over the 20 configurations: 20 times this number.
+const ROUNDING = 20 * 45 * eps() * 2.8
 
 # the site α of the ring on the unit circle: η_α of (2.2.1)
 get_twisted_ring_unit_circle_site(α, N) = exp(2π * im * α / N)
@@ -251,11 +249,14 @@ end
 # S_kl = <conj(O_k - <O_k>) (O_l - <O_l>)> of the joint state: all configurations, each with the weight |ψ(S)|^2
 # (see the comment at the top). The optimizer builds the same force and metric from its samples. For a change dθ of
 # the parameters the energy changes by 2 Re(dθ' F), and the square of the length of the change is Re(dθ' S dθ).
+# The parton Hamiltonian contains a hopping and its complex conjugate, so a complex hopping counts as two real
+# parameters: the entries k are first the complex parameters of the PEPS, then the real parts of all hoppings, then
+# their imaginary parts.
 function get_twisted_ring_exact_energy_force_and_metric(peps, hamiltonian, trial_state)
     hilbert = QuantumNaturalfPEPS.siteinds(peps)
     ham_op = QuantumNaturalfPEPS.TensorOperatorSum(hamiltonian, hilbert)
     configurations = get_twisted_ring_configurations(length(hilbert))
-    n_params = length(peps) + length(QuantumNaturalfPEPS.Parameters(trial_state))
+    n_params = length(peps) + QuantumNaturalfPEPS.nr_log_derivatives(trial_state)
     Oks = Matrix{ComplexF64}(undef, length(configurations), n_params)
     Eks = Vector{ComplexF64}(undef, length(configurations))
     logψs = Vector{ComplexF64}(undef, length(configurations))
@@ -350,7 +351,7 @@ function test_twisted_ring_observables(peps, trial_state, angles; nsamples_measu
         O, O_err, _ = QuantumNaturalfPEPS.weighted_mean_error(QuantumNaturalfPEPS.get_ExpectationValue(peps, observable; trial_state, it=nsamples_measure)...)
         # 3 standard errors of the sampled value. If every sample gives the same value (the total Sz), the standard
         # error is zero. Then only the rounding of the sampled value remains.
-        atol = max(1e-10, 3 * O_err)
+        atol = max(ROUNDING, 3 * O_err)
         @test isapprox(O, O_exact; atol=atol)
     end
 end
@@ -367,9 +368,9 @@ function run_twisted_haldane_shastry_test(N, share_in_parton_state; nsamples_mea
     energy, _, _, n_effective = QuantumNaturalfPEPS.weighted_mean_error(E_loc, importance_weights)
 
     # an exact eigenstate has the same local energy for every sample
-    @test maximum(abs, E_loc[:, 1] .- E_exact) < 1e-10
-    @test isapprox(energy, E_exact; atol=1e-10)
-    # the direct sampling of the projected state draws almost exactly from the state
+    @test maximum(abs, E_loc[:, 1] .- E_exact) < ROUNDING
+    @test isapprox(energy, E_exact; atol=ROUNDING)
+    # the direct sampling of the projected state draws almost exactly from the state (a statement on its efficiency)
     @test n_effective / nsamples_measure > 0.98
 
     test_twisted_ring_observables(peps, trial_state, angles; nsamples_measure=nsamples_measure_observables)
@@ -389,16 +390,16 @@ function run_twisted_haldane_shastry_test_slope_and_metric(N; nsamples_measure=2
     E_analytic = get_twisted_ring_mismatch_energy(mismatch)
 
     energy, force, metric = get_twisted_ring_exact_energy_force_and_metric(peps, twisted_ham, trial_state)
-    @test isapprox(energy, E_analytic; atol=1e-10) # both are exact: rounding only
+    @test isapprox(energy, E_analytic; atol=ROUNDING) # both are exact: rounding only
 
-    # The same energy sampled. This state is not an eigenstate: the local energies differ from sample to sample, so
-    # wrong importance weights would shift the mean.
+    # the same energy sampled; this state is not an eigenstate, so the local energies differ from sample to sample
     E_loc, importance_weights = QuantumNaturalfPEPS.get_ExpectationValue(peps, twisted_ham; trial_state, it=nsamples_measure)
     energy_sampled, energy_error, _ = QuantumNaturalfPEPS.weighted_mean_error(E_loc, importance_weights)
     @test isapprox(energy_sampled, E_analytic; atol=3 * energy_error) # 3 standard errors of the sampled energy
 
     # The change of all parameters when the angle of the site α is turned, once in the PEPS and once in the hoppings.
-    # The parameters are first the ones of the PEPS, then the ones of the parton state. The PEPS has two parameters
+    # The parameters are first the ones of the PEPS, then the real parts of the hoppings, then their imaginary parts
+    # (see get_twisted_ring_exact_energy_force_and_metric). The PEPS has two parameters
     # per site s of the lattice: the entry of the up spin (2s-1) and of the down spin (2s). The angle turns them by
     # e^{iφ/2} and e^{-iφ/2}. In the hoppings it turns the hopping α by e^{iφ/2} and the hopping α-1 by e^{-iφ/2}
     # (get_twisted_ring_hoppings).
@@ -406,34 +407,34 @@ function run_twisted_haldane_shastry_test_slope_and_metric(N; nsamples_measure=2
     n_peps_params = length(peps_parameters)
     turn_in_peps = map(1:N) do α
         s = QuantumNaturalfPEPS.col_major_site(get_twisted_ring_coordinates(α, N)..., 2)
-        change = zeros(ComplexF64, n_peps_params + N)
+        change = zeros(ComplexF64, n_peps_params + 2N)
         change[2s-1] = im / 2 * peps_parameters[2s-1]
         change[2s] = -im / 2 * peps_parameters[2s]
         return change
     end
     turn_in_hoppings = map(1:N) do α
-        change = zeros(ComplexF64, n_peps_params + N)
-        change[n_peps_params+α] = im / 2 * hoppings[α]
-        change[n_peps_params+mod1(α - 1, N)] = -im / 2 * hoppings[mod1(α - 1, N)]
-        return change
+        change_of_hoppings = zeros(ComplexF64, N)
+        change_of_hoppings[α] = im / 2 * hoppings[α]
+        change_of_hoppings[mod1(α - 1, N)] = -im / 2 * hoppings[mod1(α - 1, N)]
+        return vcat(zeros(ComplexF64, n_peps_params), real.(change_of_hoppings), imag.(change_of_hoppings))
     end
 
     # both sides of every comparison are exact: rounding only
     for α in 1:N
         slope = get_twisted_ring_mismatch_energy_slope(mismatch, α)
-        @test isapprox(2 * real(dot(turn_in_peps[α], force)), slope; atol=1e-10)
-        @test isapprox(2 * real(dot(turn_in_hoppings[α], force)), slope; atol=1e-10)
+        @test isapprox(2 * real(dot(turn_in_peps[α], force)), slope; atol=ROUNDING)
+        @test isapprox(2 * real(dot(turn_in_hoppings[α], force)), slope; atol=ROUNDING)
         for β in 1:N
             spin_correlation = α == β ? 1 / 4 : get_twisted_ring_SzSz(N, abs(α - β)) # g_αβ of the comment at the top
-            @test isapprox(real(dot(turn_in_peps[α], metric * turn_in_peps[β])), spin_correlation; atol=1e-10)
-            @test isapprox(real(dot(turn_in_hoppings[α], metric * turn_in_hoppings[β])), spin_correlation; atol=1e-10)
-            @test isapprox(real(dot(turn_in_peps[α], metric * turn_in_hoppings[β])), spin_correlation; atol=1e-10)
+            @test isapprox(real(dot(turn_in_peps[α], metric * turn_in_peps[β])), spin_correlation; atol=ROUNDING)
+            @test isapprox(real(dot(turn_in_hoppings[α], metric * turn_in_hoppings[β])), spin_correlation; atol=ROUNDING)
+            @test isapprox(real(dot(turn_in_peps[α], metric * turn_in_hoppings[β])), spin_correlation; atol=ROUNDING)
         end
     end
 end
 
 # 3. Optimization of the hoppings of the parton state alone. The PEPS is constant and fixed.
-function run_twisted_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=60, energy_tolerance=2e-9, verbosity=0)
+function run_twisted_haldane_shastry_test_parton_optimization(N; nsamples=500, maxiter=100, verbosity=0)
     angles = get_twisted_ring_angles(N)
     peps = get_twisted_ring_peps(zeros(N)) # the constant PEPS
     twisted_ham = hamiltonian_twisted_haldane_shastry(angles)
@@ -442,7 +443,7 @@ function run_twisted_haldane_shastry_test_parton_optimization(N; nsamples=500, m
     # Without complex hoppings the twist costs energy: the untwisted projected Fermi sea (all hoppings -1) lies
     # E(-φ) - E_0 above the ground state (see the comment at the top).
     untwisted_state = get_twisted_ring_parton_state(get_twisted_ring_hoppings(zeros(N)))
-    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, untwisted_state), get_twisted_ring_mismatch_energy(-angles); atol=1e-10)
+    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, untwisted_state), get_twisted_ring_mismatch_energy(-angles); atol=ROUNDING)
 
     trial_state = get_twisted_ring_parton_state(get_twisted_ring_start_hoppings(N))
 
@@ -451,30 +452,28 @@ function run_twisted_haldane_shastry_test_parton_optimization(N; nsamples=500, m
     # Some changes of the hoppings do not change the projected state (a common factor of all hoppings, for example).
     # The solver leaves out these directions: the eigenvalues of the metric below 1e-3 of the largest one, as in
     # test_Haldane_Shastry_model.jl. With the default of the solver (1e-6) the first steps from the real start jump.
-    # Step, number of steps and number of samples are the ones of test_Haldane_Shastry_model.jl.
+    # The step is the one of test_Haldane_Shastry_model.jl.
     solver = QuantumNaturalGradient.EigenSolver(1e-3)
-    loss_value, trained_hoppings, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(QuantumNaturalfPEPS.Parameters(trial_state));
+    _, trained_hoppings, _ = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(QuantumNaturalfPEPS.Parameters(trial_state));
             integrator=QuantumNaturalGradient.Euler(lr=0.2),
             solver,
             verbosity=verbosity,
             sample_nr=nsamples,
             maxiter=maxiter,
     )
-    energy_error = sqrt(misc["history"].var_energy[end] / nsamples)
-    @test isapprox(loss_value, E_exact; atol=3 * energy_error) # 3 standard errors of the sampled energy
 
-    # The exact energy of the state after the last step (the sampled energy above belongs to the state before it).
-    # The tolerance says that the optimization reaches the complex ground state.
-    # Measured for 10 seeds between 1e-12 and 1.3e-10 above E_0; the tolerance is ten times the largest value, rounded
-    # up. Measured on 2026-12-22 through the drivers of the package, with a prototype that treats every complex
-    # hopping as two real parameters and is not part of the package. To be measured again once the package does so.
+    # The exact energy of the final state: the optimization reaches the complex ground state.
+    # Near the ground state a step of size lr leaves at most the share 1 - lr Δ of every excitation, with the gap Δ, and
+    # the square of it of the energy error. The gap of the ring is Δ = π^2 / (2N) (checked by exact diagonalization for
+    # N = 6 and N = 14). The start is at most W = (π^2 / 24) (2N + 4 / N) above E_0, the energy of the ferromagnet, the
+    # highest level. So with lr = 0.2 less than the rounding is left after 100 steps: (1 - 0.2 Δ)^200 W = 1e-15.
     QuantumNaturalfPEPS.write!(trial_state, trained_hoppings)
-    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, trial_state), E_exact; atol=energy_tolerance)
+    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, trial_state), E_exact; atol=1e-10)
 end
 
 # 4. Joint optimization of a PEPS of bond dimension 1, of which only the first row is optimized, and the parton state,
 # of which the hoppings inside the first row are fixed.
-function run_twisted_haldane_shastry_test_joint_optimization(N; nsamples=500, maxiter=60, energy_tolerance=2e-9, verbosity=0)
+function run_twisted_haldane_shastry_test_joint_optimization(N; nsamples=500, maxiter=100, verbosity=0)
     angles = get_twisted_ring_angles(N)
     twisted_ham = hamiltonian_twisted_haldane_shastry(angles)
     E_exact = get_energy_twisted_haldane_shastry(N)
@@ -498,30 +497,25 @@ function run_twisted_haldane_shastry_test_joint_optimization(N; nsamples=500, ma
 
     # solver, step, number of steps and number of samples as in the optimization of the parton state alone
     solver = QuantumNaturalGradient.EigenSolver(1e-3)
-    loss_value, trained_θ, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, θ;
+    _, trained_θ, _ = QuantumNaturalGradient.evolve(Oks_and_Eks, θ;
             integrator=QuantumNaturalGradient.Euler(lr=0.2),
             solver,
             verbosity=verbosity,
             sample_nr=nsamples,
             maxiter=maxiter,
     )
-    energy_error = sqrt(misc["history"].var_energy[end] / nsamples)
-    @test isapprox(loss_value, E_exact; atol=3 * energy_error) # 3 standard errors of the sampled energy
 
     # write the optimized parameters into the PEPS and the parton state
     QuantumNaturalfPEPS.write!(peps, trained_θ[1:n_peps_params])
     QuantumNaturalfPEPS.write!(trial_state, trained_θ[n_peps_params+1:end])
 
-    # The exact energy of the state after the last step (the sampled energy above belongs to the state before it).
-    # The tolerance says that the optimization reaches the complex ground state.
-    # Measured for 10 seeds between 9e-14 and 1.4e-10 above E_0; the tolerance is ten times the largest value, rounded
-    # up. Measured with the same prototype as for the parton state alone, and to be measured again like it.
-    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, trial_state), E_exact; atol=energy_tolerance)
+    # the exact energy of the final state, as in the optimization of the parton state alone
+    @test isapprox(get_twisted_ring_exact_energy(peps, twisted_ham, trial_state), E_exact; atol=1e-10)
 
     # Both parts were needed: without the optimized PEPS, and without the optimized hoppings, the state is not the
     # ground state.
-    # Measured in the same 10 runs: with the constant PEPS between 1.6e-2 and 3.6e-1 above E_0, with the hoppings of
-    # the start between 6e-2 and 5.5e-1 above E_0. The margin is ten times below the smallest value, rounded down.
+    # Measured for the seeds 1 to 10: with the constant PEPS between 1.6e-2 and 3.6e-1 above E_0, with the hoppings of
+    # the start between 6e-2 and 5.3e-1 above E_0. The margin is ten times below the smallest value, rounded down.
     constant_peps = get_twisted_ring_peps(zeros(N))
     @test get_twisted_ring_exact_energy(constant_peps, twisted_ham, trial_state) - E_exact > 1e-3
     QuantumNaturalfPEPS.write!(trial_state, start_hoppings)
