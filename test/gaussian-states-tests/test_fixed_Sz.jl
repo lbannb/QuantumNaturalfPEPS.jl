@@ -7,6 +7,12 @@ using QuantumNaturalfPEPS
 =#
 
 @testset "Fixed Sz sector" begin
+    # the Sz of the flavours, written out: the first flavour of a site is the largest Sz
+    @testset "Sz of the flavours" begin
+        @test QuantumNaturalfPEPS.sz_per_mode(4, 2) == [1 / 2, -1 / 2, 1 / 2, -1 / 2]
+        @test QuantumNaturalfPEPS.sz_per_mode(6, 3) == [1, 0, -1, 1, 0, -1]
+    end
+
     @testset "Parton indexing" begin
         Lx, Ly = 2,2
         L = Lx * Ly
@@ -66,6 +72,20 @@ using QuantumNaturalfPEPS
         end
 
     end
+end
+
+# The matrices of the annihilation operators in the Fock space. The basis states are the configurations
+# digits(i, base=2, pad=N). An operator gets the sign -1 from every occupied mode before its own.
+function annihilation_operators(N)
+    empty_mode, sign, annihilate = [1.0 0.0; 0.0 1.0], [1.0 0.0; 0.0 -1.0], [0.0 1.0; 0.0 0.0]
+    return [reduce(kron, [k > m ? empty_mode : k == m ? annihilate : sign for k in N:-1:1]) for m in 1:N]
+end
+
+# the many-body Hamiltonian 1/2 Ψ† H_BdG Ψ with Ψ = (f_1, ..., f_N, f†_1, ..., f†_N)
+function many_body_hamiltonian(H_BdG)
+    f = annihilation_operators(size(H_BdG, 1) ÷ 2)
+    Ψ = vcat(f, transpose.(f))
+    return Hermitian(sum(H_BdG[a, b] / 2 * transpose(Ψ[a]) * Ψ[b] for a in eachindex(Ψ), b in eachindex(Ψ) if H_BdG[a, b] != 0))
 end
 
 # checks if the BdG Hamiltonian preserves Sz
@@ -235,28 +255,31 @@ end
                     Sz_op = QNF.sz_operator_BdG(N, nf)
                     @test norm(Hm * Sz_op - Sz_op * Hm, Inf) < 1e-12 # commutes with Sz
 
-                    n_reachable = 0
+                    configurations = [digits(i, base=2, pad=N) for i in 0:2^N-1]
+                    Sz = [dot(QNF.sz_per_mode(N, nf), c) for c in configurations]
+                    parity = [sum(c) % 2 for c in configurations]
+                    H = nf == 2 ? many_body_hamiltonian(Hm) : nothing # for S = 1 the Fock space is too large for dense matrices
+
                     for ps in (0, 1), tSz in (-S*L):0.5:(S*L)
-                        local GS
-                        try
-                            GS = QNF.GaussianState(H_func, N; η=η, parity_sector=ps,
-                                                   target_Sz=tSz, n_flavours=nf)
-                        catch err
-                            # not every (Sz, parity) pair exists; it has to say so rather than
-                            # silently hand back a state from a different sector
-                            err isa ArgumentError || rethrow()
+                        build_state() = QNF.GaussianState(H_func, N; η=η, parity_sector=ps, target_Sz=tSz, n_flavours=nf)
+                        # not every (Sz, parity) pair exists. Exactly those without any configuration must be refused.
+                        sector = findall((Sz .== tSz) .& (parity .== ps))
+                        if isempty(sector)
+                            @test_throws ArgumentError build_state()
                             continue
                         end
-                        n_reachable += 1
-                        configs() = (digits(i, base=2, pad=N) for i in 0:(2^N - 1))
+                        GS = build_state()
+                        amplitudes = [QNF.get_amplitude(GS, c) for c in configurations]
+                        probabilities = [QNF.get_prob(GS, c) for c in configurations]
 
-                        @test isapprox(QNF.get_Sz_from_Γ(GS), tSz; atol=1e-9)   # requested sector
-                        @test QNF.getParity(GS.Γ) == ps                         # requested parity
-                        @test isapprox(sum(QNF.get_prob(GS, c) for c in configs()), 1.0; atol=1e-9) # normalization correct
-                        @test isapprox(sum(abs2(QNF.get_amplitude(GS, c)) for c in configs()), 1.0; atol=1e-9) # normalization correct
-                        @test maximum(abs(QNF.get_prob(GS, c) - abs2(QNF.get_amplitude(GS, c))) for c in configs()) < 1e-9 # probabilities and amplitudes consistent
+                        @test isapprox(QNF.get_Sz_from_Γ(GS), tSz; atol=1e-11)       # requested sector
+                        @test QNF.getParity(GS.Γ) == ps                             # requested parity
+                        @test isapprox(sum(probabilities), 1; atol=1e-11)           # normalization correct
+                        @test isapprox(sum(abs2, amplitudes[sector]), 1; atol=1e-11) # normalization correct, only this sector
+                        @test maximum(abs, probabilities .- abs2.(amplitudes)) < 1e-11 # probabilities and amplitudes consistent
+                        # the lowest state of the sector
+                        isnothing(H) || @test isapprox(real(dot(amplitudes, H * amplitudes)), eigmin(Hermitian(H[sector, sector])); atol=1e-11)
                     end
-                    @test n_reachable > 0 # at least one Sz sector must be reachable for any η
 
                     # a target far outside the reachable range must raise, not clamp
                     @test_throws ArgumentError QNF.GaussianState(H_func, N; η=η, parity_sector=0,
@@ -280,20 +303,6 @@ end;
 =#
 @testset "zero modes: lowest state of every Sz sector (exact)" begin
     QNF = QuantumNaturalfPEPS
-
-    # The matrices of the annihilation operators in the Fock space. The basis states are the configurations
-    # digits(i, base=2, pad=N). An operator gets the sign -1 from every occupied mode before its own.
-    function annihilation_operators(N)
-        empty_mode, sign, annihilate = [1.0 0.0; 0.0 1.0], [1.0 0.0; 0.0 -1.0], [0.0 1.0; 0.0 0.0]
-        return [reduce(kron, [k > m ? empty_mode : k == m ? annihilate : sign for k in N:-1:1]) for m in 1:N]
-    end
-
-    # the many-body Hamiltonian 1/2 Ψ† H_BdG Ψ with Ψ = (f_1, ..., f_N, f†_1, ..., f†_N)
-    function many_body_hamiltonian(H_BdG)
-        f = annihilation_operators(size(H_BdG, 1) ÷ 2)
-        Ψ = vcat(f, transpose.(f))
-        return Hermitian(sum(H_BdG[a, b] / 2 * transpose(Ψ[a]) * Ψ[b] for a in eachindex(Ψ), b in eachindex(Ψ) if H_BdG[a, b] != 0))
-    end
 
     cases = (
         # the two zero modes of every flavour are split by the size of rounding errors
