@@ -1,4 +1,5 @@
 using QuantumNaturalfPEPS
+using QuantumNaturalGradient
 using ITensors
 using LinearAlgebra
 using Random
@@ -75,12 +76,11 @@ using Test
     3. Proposal of the sampler, 4×4 lattice, exact. All configurations are pushed through the sampler: the 12 870
        with Sz = 0 for the parent without the field and Nup fixed, and all 65 536 for the parent with the field and
        no fixed Nup. Their probabilities q sum to 1, every configuration of the state can be drawn (otherwise the
-       importance weights would be biased), and the effective share is above 0.95.
+       importance weights would be biased), and the effective share is as high as it was when this test was written.
     4. The sampler of the package (get_sample) reports exactly this probability q for the samples it draws.
-    5. Larger lattice, 8×8, sampled. The effective share stays high: 0.90 for hopping only (about 0.10 without tilt
-       and pairs). It still falls with the lattice size (about 0.66 on 12×12), so this is a check of this size, not
-       of all sizes.
-    The effective shares with pairing are not measured yet. The tests ask for the same bounds as for hopping only.
+    5. Larger lattice, 8×8, sampled. The effective share stays high: 0.94 for hopping only (about 0.10 without tilt
+       and pairs) and 0.83 with pairing. It still falls with the lattice size (about 0.66 on 12×12 for hopping only), so
+       this is a check of this size, not of all sizes.
     6. Gauge rotation, 4×4 lattice with the staggered field, exact, and 8×8 lattice with 50 configurations. The
        partons of every site are rotated with an angle θ, which is π/4 and π/8 in turn from site to site:
        f_↑ -> cos θ f_↑ + i sin θ f†_↓ and f_↓ -> cos θ f_↓ - i sin θ f†_↑. This mixes the empty and the doubly
@@ -100,6 +100,10 @@ using Test
        makes the amplitudes complex, but only by phases that do not depend on the parameters. With imaginary hoppings
        the flux through the triangles is ±π/2 instead of 0 and π. No choice of phases makes such a Hamiltonian real,
        and the log-derivatives are complex.
+       With complex parameters η the Hamiltonian contains η and conj(η). The state then returns the log-derivatives
+       with respect to the real part of every parameter and after them those with respect to every imaginary part.
+       They are compared with finite differences of the amplitudes. The four cases, with and without the staggered
+       field for both parents, cover every route on which the package computes them.
     8. Determinant and Pfaffian, 4×4 lattice, exact, with the staggered field. For a parent without pairing the state
        uses determinants, for a parent with pairing Pfaffians. The Pfaffians also hold without pairing. Both are
        applied to the same hopping Hamiltonian: the amplitudes of all configurations agree up to one common phase,
@@ -122,6 +126,15 @@ using Test
         equally strong by the symmetry of the lattice, and rounding decides which of the two a route takes: the two
         routes then use different pairs, and q differs by a few percent, although both are valid proposals. So for
         hopping only q is compared with all pairs of sites, which leaves no choice.
+    12. Random parton Hamiltonians on 3 to 5 sites, for every kind of parton state: with and without conservation of Sz,
+        with and without pairing, real and complex. No symmetry of a lattice can hide an error there. Tested are the
+        proposal, which is exact on three sites, also with a field; the amplitudes and log-derivatives; the state after
+        `write!`; the amplitudes relative to a sample; the sector of a Gaussian state with `target_Sz`; and that the
+        samples follow the probability that is reported.
+    13. The parts that a PEPS uses: its field in the proposal, the joint draw of a spin, and what is refused for complex
+        hoppings. The tilt that the sweep starts from.
+    14. Steps close to a level crossing. The bound that stops the optimizer in front of a crossing is compared with the
+        levels of the Hamiltonian, for every kind of parton state, and allowed steps must not change the filled levels.
 =#
 
 Random.seed!(1234)
@@ -409,7 +422,7 @@ get_rotated_hamiltonian(H_BdG_func, B) = (η, n_modes) -> Hermitian(B' * Matrix(
 # the log-derivatives ∂ log(amplitude) / ∂η_i of the amplitude of a spin configuration (a vector over the sites), from
 # get_Ok, which the optimization uses
 function get_log_gradient(state, configuration, Lx, Ly)
-    Ok = zeros(ComplexF64, length(QuantumNaturalfPEPS.Parameters(state)))
+    Ok = zeros(ComplexF64, QuantumNaturalfPEPS.nr_log_derivatives(state))
     QuantumNaturalfPEPS.get_Ok(state, reshape(configuration, Lx, Ly), Ok)
     return Ok
 end
@@ -487,6 +500,98 @@ parents = (
     (name="hopping + pairing", pairing=true),
 )
 
+# A parton Hamiltonian H(η) = η_1 H_1 + η_2 H_2 + η_3 H_3 on N sites with random matrices H_i: no symmetry can hide an
+# error. `conserve_Sz` leaves out every term that turns an up into a down parton or changes n_up - n_down.
+function get_random_parton_hamiltonian(N; conserve_Sz, pairing, complex_entries)
+    n_modes = 2N
+    random_matrix() = complex_entries ? randn(ComplexF64, n_modes, n_modes) : randn(n_modes, n_modes)
+    changes_Sz(a, b) = isodd(a) != isodd(b) # for a hopping between the modes a and b; for a pair it is the opposite
+    matrices = map(1:3) do _
+        T, D = random_matrix(), random_matrix()
+        T, D = T + T', D - transpose(D)
+        pairing || fill!(D, 0)
+        if conserve_Sz
+            for a in 1:n_modes, b in 1:n_modes
+                changes_Sz(a, b) ? (T[a, b] = 0) : (D[a, b] = 0)
+            end
+        end
+        [T D; D' -transpose(T)]
+    end
+    return (η, _) -> Hermitian(sum(η .* matrices))
+end
+
+# The projected state of a random Hamiltonian. The next Hamiltonian is taken if the projection of the ground state is
+# zero or trivial: with the wrong parity, without pairing if the number of partons is not N, and with conservation of Sz
+# if all spins are equal.
+function get_random_projected_state(N; conserve_Sz, pairing, complex_entries, kwargs...)
+    η = [1.0, 0.4, -0.7]
+    while true
+        H_BdG_func = get_random_parton_hamiltonian(N; conserve_Sz, pairing, complex_entries)
+        GS = QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, parity_sector=N % 2)
+        all(iszero, GS.occ_ref) || continue
+        occupations = [0.5 - real(GS.Γ[2m-1, 2m]) for m in 1:2N]
+        pairing || abs(sum(occupations) - N) < 1e-6 || continue
+        if conserve_Sz
+            Nup = (N + sum(occupations[1:2:end]) - sum(occupations[2:2:end])) / 2
+            1 - 1e-6 < Nup < N - 1 + 1e-6 || continue
+        end
+        return QuantumNaturalfPEPS.gutzwiller_project(GS; kwargs...), H_BdG_func, η
+    end
+end
+get_all_configurations(N) = [[(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1]
+
+random_cases = [(; conserve_Sz, pairing, complex_entries) for conserve_Sz in (true, false) for pairing in (false, true) for complex_entries in (false, true)]
+tilt_cases = (
+    (name="real hopping", staggered_field=0.0, complex_hopping=false),
+    (name="complex hopping", staggered_field=0.0, complex_hopping=true),
+    (name="staggered field", staggered_field=0.5, complex_hopping=false),
+)
+case_name(case) = join([case.conserve_Sz ? "conserves Sz" : "mixes up and down", case.pairing ? "pairing" : "hopping", case.complex_entries ? "complex" : "real"], ", ")
+
+# The same BdG matrix with a closed gap. With pairing the smallest quasiparticle energy becomes zero; without pairing the
+# levels N and N + 1 of the hopping matrix become equal. Both keep the conservation of Sz and the pairing or its absence.
+function close_gap(H_BdG, N; pairing)
+    n_modes = 2N
+    block = pairing ? H_BdG : H_BdG[1:n_modes, 1:n_modes]
+    middle = pairing ? n_modes : N
+    (; values, vectors) = eigen(Hermitian(Matrix(block)))
+    values[middle:middle+1] .= sum(values[middle:middle+1]) / 2
+    closed = vectors * Diagonal(values) * vectors'
+    pairing || (closed = [closed zeros(n_modes, n_modes); zeros(n_modes, n_modes) -transpose(closed)])
+    return Hermitian(closed)
+end
+
+# The blocks of the BdG matrix whose lowest levels are filled, as pairs (modes, number of filled levels). With `Nup` the
+# lowest state with Nup up partons is taken, otherwise the ground state of all sectors.
+function get_filled_blocks(N, Nup; pairing)
+    up, down = 1:2:2N, 2:2:2N
+    isnothing(Nup) && return pairing ? [(1:4N, 2N)] : [(1:2N, N)]
+    return pairing ? [([up; 2N .+ down], 2Nup)] : [(up, Nup), (down, N - Nup)] # with pairing: up partons and down holes
+end
+
+# The smallest gap between the filled and the empty levels of a BdG matrix, and the change of this matrix (with the
+# largest absolute eigenvalue 1) that closes it: it raises the highest filled level |o⟩ and lowers the lowest empty one |u⟩.
+function get_closing_change(H_BdG, N, Nup; pairing)
+    n_modes = 2N
+    gaps_and_changes = map(get_filled_blocks(N, Nup; pairing)) do (modes, filled)
+        (; values, vectors) = eigen(Hermitian(H_BdG[modes, modes]))
+        o, u = vectors[:, filled], vectors[:, filled+1]
+        change = zero(H_BdG)
+        change[modes, modes] = o * o' - u * u'
+        partners = mod1.(modes .+ n_modes, 2n_modes) # the same term once more, as every BdG matrix contains it
+        change[partners, partners] = -transpose(change[modes, modes])
+        return values[filled+1] - values[filled], change
+    end
+    return argmin(first, gaps_and_changes)
+end
+
+# the orbitals that change if a filled and an empty level are exchanged
+get_filled_orbitals(parent) = parent.occupied_orbitals
+get_filled_orbitals(parent::QuantumNaturalfPEPS.PairedParent) = parent.quasiparticles
+
+# a PEPS with the same amplitude for all configurations
+constant_tensor(::Type{S}, incoming, outgoing) where {S<:Number} = ITensor(ones(S, dim.(incoming)..., dim.(outgoing)...), incoming..., outgoing...)
+
 @testset "Gutzwiller projected state sampling" begin
     @testset "Amplitude and probability against the parton Fock space (2x4, exact) ($(parent.name))" for parent in parents
         (; pairing) = parent
@@ -554,9 +659,9 @@ parents = (
         # The state draws from the tilted parent. It is a Gaussian state again, and it has exactly one parton per site.
         @test maximum(abs, imag.(QuantumNaturalfPEPS._tilted_covariance_matrix(state.parent, state.tilt))) < 1e-12
         covariance_matrix = real.(QuantumNaturalfPEPS._tilted_covariance_matrix(state.parent, state.tilt))
-        @test covariance_matrix ≈ -transpose(covariance_matrix)
-        @test (2 * covariance_matrix)^2 ≈ -I # the covariance matrix of a pure Gaussian state
-        @test maximum(abs, get_partons_per_site_from_covariance(covariance_matrix) .- 1) < 1e-8
+        @test maximum(abs, covariance_matrix .+ transpose(covariance_matrix)) < 1e-12
+        @test maximum(abs, (2 * covariance_matrix)^2 + I) < 1e-12 # the covariance matrix of a pure Gaussian state
+        @test maximum(abs, get_partons_per_site_from_covariance(covariance_matrix) .- 1) < 1e-10 # the tolerance of the tilt
 
         # The projected state is the same: the weights of all spin configurations in the tilted parent and in the
         # state differ by one common factor.
@@ -587,14 +692,16 @@ parents = (
             proposal = [exp(get_log_proposal(state, order, configuration)) for configuration in configurations]
 
             # the sampler draws with a normalized probability
-            @test isapprox(sum(proposal), 1; atol=1e-10)
+            @test isapprox(sum(proposal), 1; atol=1e-12)
             # every configuration of the state can be drawn (otherwise the importance weights would be biased)
             @test sum(target[proposal .== 0]) / sum(target) < 1e-12
 
             drawn = proposal .> 0
             effective_share = sum(target[drawn])^2 / sum(target[drawn] .^ 2 ./ proposal[drawn])
-            # measured for hopping only: 0.976 (Sz = 0) and 0.996 (staggered field, all Sz). Not measured yet with pairing.
-            @test effective_share > 0.95
+            # The share has no exact value to compare with. All configurations are summed, so it has no error bar: 0.985 for
+            # hopping only and 0.988 with pairing (Sz = 0), 0.997 and 0.998 (staggered field, all Sz). The limits are these
+            # values rounded down: a change of the proposal that makes it worse must be noticed.
+            @test effective_share > (isnothing(Nup) ? 0.995 : 0.98)
         end
     end
 
@@ -604,13 +711,12 @@ parents = (
         order = get_sampling_order(Lx, Ly)
         state = get_projected_parton_state(Lx, Ly; pairing)
         # a constant PEPS with bond dimension 1 has the same amplitude for all configurations: only the trial state is sampled
-        constant_tensor(::Type{S}, incoming, outgoing) where {S<:Number} = ITensor(ones(S, dim.(incoming)..., dim.(outgoing)...), incoming..., outgoing...)
         peps = PEPS(ITensors.siteinds("S=1/2", Lx, Ly); bond_dim=1, tensor_init=constant_tensor)
 
         for _ in 1:20
             S, logpc, _ = QuantumNaturalfPEPS.get_sample(peps; trial_state=state)
             @test sum(S) == (Lx * Ly) ÷ 2 # Sz = 0
-            @test isapprox(logpc, get_log_proposal(state, order, vec(S)[order]); atol=1e-10)
+            @test isapprox(logpc, get_log_proposal(state, order, vec(S)[order]); atol=1e-12)
         end
     end
 
@@ -628,7 +734,9 @@ parents = (
         weights = exp.(log_weights .- maximum(log_weights))
         effective_share = sum(weights)^2 / sum(weights .^ 2) / nsamples
 
-        @test effective_share > 0.80
+        # Four other seeds gave 0.935 to 0.943 for hopping only (standard error 0.0025) and 0.830 to 0.838 with pairing
+        # (0.0055). The limits are the smallest of them minus three standard errors, rounded down.
+        @test effective_share > (pairing ? 0.81 : 0.925)
     end
 
     @testset "A gauge rotation turns a hopping into a hopping and a pair amplitude (4x4)" begin
@@ -670,14 +778,14 @@ parents = (
         amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
         rotated_amplitudes = [QuantumNaturalfPEPS.get_amplitude(rotated_state, configuration) for configuration in configurations]
         common_phase = rotated_amplitudes[argmax(abs.(amplitudes))] / amplitudes[argmax(abs.(amplitudes))]
-        @test isapprox(abs(common_phase), 1; atol=1e-10)
-        @test maximum(abs, rotated_amplitudes .- common_phase .* amplitudes) < 1e-10 * maximum(abs, amplitudes)
+        @test isapprox(abs(common_phase), 1; atol=1e-12)
+        @test maximum(abs, rotated_amplitudes .- common_phase .* amplitudes) < 1e-12 * maximum(abs, amplitudes)
 
         # The log-derivatives agree as well. They are compared for the 20 configurations with the largest weight after
         # the reference, which is the one with the largest weight.
         by_weight = sortperm(abs.(amplitudes); rev=true)
         largest_deviation = get_largest_gradient_deviation(state, rotated_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
-        @test largest_deviation < 1e-8
+        @test largest_deviation < 1e-12 # rounding: 1e-14 for log-derivatives of order 1
     end
 
     @testset "A gauge rotation of the partons does not change the projected state (8x8, 50 configurations) ($(parent.name))" for parent in parents
@@ -694,10 +802,11 @@ parents = (
         amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
         rotated_amplitudes = [QuantumNaturalfPEPS.get_amplitude(rotated_state, configuration) for configuration in configurations]
         common_phase = rotated_amplitudes[argmax(abs.(amplitudes))] / amplitudes[argmax(abs.(amplitudes))]
-        @test isapprox(abs(common_phase), 1; atol=1e-6)
+        @test isapprox(abs(common_phase), 1; atol=1e-11)
         # The amplitudes of random configurations differ by many orders of magnitude, so every one is compared relative
-        # to its own size.
-        @test maximum(abs.(rotated_amplitudes .- common_phase .* amplitudes) ./ abs.(amplitudes)) < 1e-6
+        # to its own size. The smallest are 1e-18 times the largest one and keep fewer digits: the largest relative deviation
+        # for five seeds is 6.5e-10.
+        @test maximum(abs.(rotated_amplitudes .- common_phase .* amplitudes) ./ abs.(amplitudes)) < 1e-8
     end
 
     hopping_cases = (
@@ -732,7 +841,7 @@ parents = (
         exact_relative_gradients = exact_gradients[2:end, :] .- transpose(exact_gradients[1, :])
 
         # Both are exact, so they differ only by rounding: at most 2e-13 in the four cases, with log-derivatives of order 1.
-        @test maximum(abs, relative_gradients .- exact_relative_gradients) < 1e-10
+        @test maximum(abs, relative_gradients .- exact_relative_gradients) < 1e-11
 
         # With imaginary hoppings the log-derivatives have an imaginary part of order 1 (measured: up to 3.7 for hopping
         # only and 2.2 with pairing). With real hoppings they are real.
@@ -747,6 +856,142 @@ parents = (
         # on the pairing block is off.
         pair_parameters = length(η)÷2+1:length(η)
         @test (maximum(abs, exact_relative_gradients[:, pair_parameters]) > 0) == pairing
+    end
+
+    @testset "Log-derivatives of complex parameters against finite differences (2x4) (staggered field $staggered_field, $(parent.name))" for staggered_field in (0.0, 0.5), parent in parents
+        Lx, Ly = 2, 4
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; parent.pairing, staggered_field)
+        η = η .* cis.(range(-π / 4, π / 4; length=length(η))) # the same hoppings and pair amplitudes, each with its own phase
+        state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2)
+
+        # The configurations with Sz = 0 and at least 1 % of the largest weight. As in the test above, a very small
+        # amplitude has few accurate digits, and the log-derivatives are taken relative to those of one configuration.
+        configurations = [configuration for configuration in ([(s >> (site - 1)) & 1 for site in 1:N] for s in 0:2^N-1) if sum(configuration) == N ÷ 2]
+        get_amplitudes(state) = [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations]
+        amplitudes = get_amplitudes(state)
+        filter!(configuration -> abs2(QuantumNaturalfPEPS.get_amplitude(state, configuration)) > 1e-2 * maximum(abs2, amplitudes), configurations)
+        reference = argmax(abs.(get_amplitudes(state)))
+        gradients = reduce(vcat, [transpose(get_log_gradient(state, configuration, Lx, Ly)) for configuration in configurations])
+        relative_gradients = gradients .- transpose(gradients[reference, :])
+        @test size(gradients, 2) == 2 * length(η)
+
+        # The central difference (log ψ(x + h) - log ψ(x - h)) / 2h for the real and the imaginary part x of every
+        # parameter. The ratio to the reference configuration removes the free phase and norm of the two states.
+        function get_finite_differences(h)
+            columns = map([(i, direction) for direction in (1, im) for i in eachindex(η)]) do (i, direction)
+                change = zero(η)
+                change[i] = direction * h
+                ratios = get_amplitudes(get_projected_state(H_BdG_func, η .+ change, N; Nup=N ÷ 2)) ./ get_amplitudes(get_projected_state(H_BdG_func, η .- change, N; Nup=N ÷ 2))
+                return log.(ratios ./ ratios[reference]) ./ 2h
+            end
+            return reduce(hcat, columns)
+        end
+
+        # The error of a central difference is c h² with an unknown c, so (4 D(h) - D(2h)) / 3 removes it and leaves an
+        # error of order h⁴. The largest deviation is 1.3e-11 in the four cases; the tolerance is ten times that,
+        # rounded up. The log-derivatives themselves are of order 1.
+        h = 1e-3
+        finite_differences = (4 .* get_finite_differences(h) .- get_finite_differences(2h)) ./ 3
+        @test maximum(abs, relative_gradients .- finite_differences) < 2e-10
+    end
+
+    # The natural gradient for complex parameters that enter together with their complex conjugates (`real_problem` of
+    # QuantumNaturalGradient), on random numbers. The random numbers come from their own generator, so that they do not
+    # change the samples of the other tests.
+    @testset "Real problem of complex parameters: statistics, outliers and errors" begin
+        rng = Random.Xoshiro(1)
+        n_parameters, n_doubled = 5, 2
+        # exact up to rounding: the cut-off is far below the eigenvalues of these random metrics
+        solver = QuantumNaturalGradient.EigenSolver(1e-9)
+        # the log-derivatives are stored as the drivers store them, as a transposed matrix
+        natural_gradient(Oks, Eks; weights=nothing, kwargs...) = QuantumNaturalGradient.NaturalGradient(
+            transpose(permutedims(Oks)), copy(Eks), zeros(ComplexF64, length(Eks)), collect(1:length(Eks)); importance_weights=isnothing(weights) ? nothing : copy(weights), solver, verbose=false, kwargs...)
+        get_step(natural_gradient) = QuantumNaturalGradient.get_θdot(natural_gradient)
+
+        # A holomorphic parameter has the derivatives O and iO with respect to its real and its imaginary part. The
+        # same problem is solved directly and with the last two parameters given in this way. The 4 samples are fewer
+        # than the parameters: the step then solves the problem exactly, and its tdvp_error is 0.
+        @testset "statistics ($nsamples samples, weights: $weighted)" for nsamples in (60, 4), weighted in (false, true)
+            Oks, Eks = randn(rng, ComplexF64, nsamples, n_parameters), randn(rng, ComplexF64, nsamples)
+            weights = weighted ? 0.1 .+ rand(rng, nsamples) : nothing
+            direct = natural_gradient(Oks, Eks; weights)
+            doubled = natural_gradient(hcat(Oks, im .* Oks[:, end-n_doubled+1:end]), Eks; weights, nr_nonholomorphic=n_doubled)
+            for statistic in (QuantumNaturalGradient.energy_error, QuantumNaturalGradient.energy_var_error, QuantumNaturalGradient.var, QuantumNaturalGradient.weight_effective_sample_nr)
+                @test isapprox(statistic(doubled.Es), statistic(direct.Es); rtol=1e-12)
+            end
+            @test isapprox(get_step(doubled), get_step(direct); rtol=1e-10)
+            @test isapprox(doubled.tdvp_error, direct.tdvp_error; atol=1e-10)
+            nsamples < n_parameters && @test abs(doubled.tdvp_error) < 1e-10
+            @test length(doubled) == nsamples
+            @test occursin("Nₛ=$nsamples", string(doubled))
+            @test_throws ArgumentError QuantumNaturalGradient.get_θdot(doubled; mode="REAL") # real-time evolution
+        end
+
+        # One of 300 energies is far away and has a large weight. The step after its removal is the one of the other 299
+        # samples alone. Without weights it is the one with equal weights.
+        @testset "removal of outliers" begin
+            nsamples, outlier = 300, 7
+            Oks, Eks, weights = randn(rng, ComplexF64, nsamples, n_parameters), randn(rng, ComplexF64, nsamples) .- 5, 0.1 .+ rand(rng, nsamples)
+            Eks[outlier], weights[outlier] = 60, 20
+            kept = setdiff(1:nsamples, outlier)
+            without_outlier = natural_gradient(Oks, Eks; weights, discard_outliers=0.2)
+            @test without_outlier.samples == kept
+            @test isapprox(get_step(without_outlier), get_step(natural_gradient(Oks[kept, :], Eks[kept]; weights=weights[kept])); rtol=1e-10)
+
+            without_weights = natural_gradient(Oks, Eks; discard_outliers=0.05)
+            @test without_weights.samples == kept
+            @test isapprox(get_step(without_weights), get_step(natural_gradient(Oks[kept, :], Eks[kept])); rtol=1e-10)
+
+            # Normally distributed complex energies of variance 1 around -5 have no outlier: with 500 of them no single
+            # one changes the mean or the variance by 5 %.
+            nsamples = 500
+            @test length(natural_gradient(randn(rng, ComplexF64, nsamples, n_parameters), randn(rng, ComplexF64, nsamples) .- 5; weights=ones(nsamples), discard_outliers=0.05)) == nsamples
+        end
+
+        # The complex conjugate of all log-derivatives and energies gives the complex conjugate of the step, also if all
+        # imaginary parts of the energies are negative.
+        @testset "energies with negative imaginary parts" begin
+            Oks, Eks = randn(rng, ComplexF64, 60, n_parameters), randn(rng, 60) .- im .* rand(rng, 60)
+            @test isapprox(get_step(natural_gradient(Oks, Eks)), conj(get_step(natural_gradient(conj(Oks), conj(Eks)))); rtol=1e-10)
+        end
+
+        # What does not fit together is refused with a message: a driver without the entry :nr_nonholomorphic, a vector
+        # of the wrong length for the log-derivatives, and a real PEPS next to complex hoppings.
+        @testset "errors" begin
+            driver = (θ, nsamples) -> Dict(:Oks => randn(rng, ComplexF64, nsamples, n_parameters + n_doubled), :Eks => randn(rng, ComplexF64, nsamples),
+                                           :logψs => zeros(ComplexF64, nsamples), :samples => collect(1:nsamples))
+            @test_throws DimensionMismatch QuantumNaturalGradient.NaturalGradient(zeros(ComplexF64, n_parameters), driver; sample_nr=10)
+
+            Lx, Ly = 2, 2
+            H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=true)
+            state = get_projected_state(H_BdG_func, complex(η), Lx * Ly; Nup=Lx * Ly ÷ 2)
+            hilbert = ITensors.siteinds("S=1/2", Lx, Ly)
+            S = [0 1; 1 0]
+            peps = PEPS(ComplexF64, hilbert; bond_dim=1)
+            logψ, env_top, env_down, _ = QuantumNaturalfPEPS.get_logψ_and_envs(peps, S)
+            too_short = zeros(ComplexF64, length(peps) + length(η)) # one entry per complex parameter instead of two
+            @test_throws DimensionMismatch QuantumNaturalfPEPS.get_Ok(peps, env_top, env_down, S, logψ; trial_state=state, Ok=too_short)
+
+            hamiltonian = QuantumNaturalfPEPS.hamiltonian_J1J2_H(Lx, Ly; J1=1.0, J2=0.0, H=0.0)
+            @test_throws ArgumentError QuantumNaturalfPEPS.generate_Oks_and_Eks(PEPS(Float64, hilbert; bond_dim=1), hamiltonian; trial_state=state)
+        end
+
+        # The error of the real mean μ = Re(Σ w E) / Σ w is sqrt(Σ w² Re(E - μ)²) / Σ w to first order. The imaginary part
+        # of the energies does not count. QuantumNaturalGradient divides by N - 1 instead of N.
+        @testset "error of the mean energy ($T, weights: $name)" for T in (Float64, ComplexF64), (name, weights) in (("none", nothing), ("equal", ones(60)), ("uneven", 0.1 .+ rand(rng, 60)))
+            nsamples = 60
+            Eks = randn(rng, T, nsamples) .- 5
+            w = isnothing(weights) ? ones(nsamples) : weights
+            energy = real(sum(w .* Eks)) / sum(w)
+            exact_error = sqrt(sum(w .^ 2 .* real.(Eks .- energy) .^ 2)) / sum(w)
+            sampled_energy, sampled_error, _ = QuantumNaturalfPEPS.weighted_mean_error(Eks, w)
+            @test isapprox(sampled_energy, energy; rtol=1e-12)
+            @test isapprox(sampled_error, exact_error; rtol=1e-12)
+            summary = QuantumNaturalGradient.EnergySummary(Eks; importance_weights=weights)
+            @test isapprox(real(summary.mean), energy; rtol=1e-12)
+            @test isapprox(QuantumNaturalGradient.energy_error(summary), exact_error * sqrt(nsamples / (nsamples - 1)); rtol=1e-12)
+        end
     end
 
     @testset "Determinant and Pfaffian give the same projected state for a parent without pairing (4x4, exact)" begin
@@ -770,14 +1015,14 @@ parents = (
         determinants = [QuantumNaturalfPEPS.get_amplitude(determinant_state, configuration) for configuration in configurations]
         pfaffians = [QuantumNaturalfPEPS.get_amplitude(pfaffian_state, configuration) for configuration in configurations]
         common_phase = pfaffians[argmax(abs.(determinants))] / determinants[argmax(abs.(determinants))]
-        @test isapprox(abs(common_phase), 1; atol=1e-10)
-        @test maximum(abs, pfaffians .- common_phase .* determinants) < 1e-10 * maximum(abs, determinants)
+        @test isapprox(abs(common_phase), 1; atol=1e-12)
+        @test maximum(abs, pfaffians .- common_phase .* determinants) < 1e-12 * maximum(abs, determinants)
 
         # The log-derivatives agree as well, with respect to the hoppings and to the pair amplitudes. They are compared
         # for the 20 configurations with the largest weight after the reference, which is the one with the largest weight.
         by_weight = sortperm(abs.(determinants); rev=true)
         largest_deviation = get_largest_gradient_deviation(determinant_state, pfaffian_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
-        @test largest_deviation < 1e-10
+        @test largest_deviation < 1e-11
     end
 
     @testset "Weak pairing against the parton Fock space (2x4, exact)" begin
@@ -839,14 +1084,14 @@ parents = (
         fast_amplitudes = [QuantumNaturalfPEPS.get_amplitude(fast_state, configuration) for configuration in configurations]
         general_amplitudes = [QuantumNaturalfPEPS.get_amplitude(general_state, configuration) for configuration in configurations]
         common_phase = general_amplitudes[argmax(abs.(fast_amplitudes))] / fast_amplitudes[argmax(abs.(fast_amplitudes))]
-        @test isapprox(abs(common_phase), 1; atol=1e-10)
-        @test maximum(abs, general_amplitudes .- common_phase .* fast_amplitudes) < 1e-10 * maximum(abs, fast_amplitudes)
+        @test isapprox(abs(common_phase), 1; atol=1e-12)
+        @test maximum(abs, general_amplitudes .- common_phase .* fast_amplitudes) < 1e-12 * maximum(abs, fast_amplitudes)
 
         # The log-derivatives agree as well. They are compared for the 20 configurations with the largest weight after
         # the reference, which is the one with the largest weight.
         by_weight = sortperm(abs.(fast_amplitudes); rev=true)
         largest_deviation = get_largest_gradient_deviation(fast_state, general_state, configurations[by_weight[2:21]], configurations[by_weight[1]], Lx, Ly)
-        @test largest_deviation < 1e-10
+        @test largest_deviation < 1e-11
 
         # The samplers of the two routes draw a configuration with the same probability q. Every 25th configuration is
         # tested (515 of them). get_log_proposal takes a configuration in the sampling order.
@@ -854,6 +1099,418 @@ parents = (
         tested = configurations[1:25:end]
         fast_proposal = [exp(get_log_proposal(fast_state, order, configuration[order])) for configuration in tested]
         general_proposal = [exp(get_log_proposal(general_state, order, configuration[order])) for configuration in tested]
-        @test maximum(abs, general_proposal .- fast_proposal) < 1e-8 * maximum(fast_proposal)
+        @test maximum(abs, general_proposal .- fast_proposal) < 1e-10 * maximum(fast_proposal)
+    end
+
+    #=
+        With at most two sites left after the drawn one, the factor F_k is exact: it is the probability that these
+        two hold one parton each, W_l W_m (P_lm / (W_l W_m)) = P_lm. On three sites the proposal is then no estimate:
+        with the field h (s = +1 for up, -1 for down) the first k spins are drawn with the weight
+            Σ_{later spins} P(σ) exp(Σ_{l>k} h_l s_l),
+        and without a field q(σ) = P(σ) / Σ P. This holds for every tilt and every tilt update. N = 3 is odd as well.
+        Tolerance: rounding (largest deviation 2.4e-15).
+    =#
+    @testset "On three sites the proposal is exact ($(case_name(case)), $(with_field ? "field" : "no field"))" for case in random_cases, with_field in (false, true)
+        N, order = 3, [2, 3, 1]
+        for _ in 1:5
+            state, _, _ = get_random_projected_state(N; case...)
+            field = with_field ? randn(N) : zeros(N) # one value per site, in the order of the sweep
+            QuantumNaturalfPEPS.set_sweep_start!(state, order, field)
+            configurations = [c[order] for c in get_all_configurations(N)] # in the order of the sweep
+            target = [QuantumNaturalfPEPS.get_prob(state, get_configuration_by_site(c, order)) for c in configurations]
+            weight(drawn) = sum(P * exp(sum((1 - 2c[l]) * field[l] for l in length(drawn)+1:N; init=0.0)) for (c, P) in zip(configurations, target) if c[1:length(drawn)] == drawn)
+            exact = [prod(weight(c[1:k]) / (weight([c[1:k-1]; 0]) + weight([c[1:k-1]; 1])) for k in 1:N if weight(c[1:k]) > 0; init=1.0) * (all(weight(c[1:k]) > 0 for k in 1:N)) for c in configurations]
+            proposal = [exp(get_log_proposal(state, order, c)) for c in configurations]
+            deviation = maximum(abs, proposal .- exact)
+            @test deviation < 1e-12
+        end
+    end
+
+    #=
+        Without the factor F_k the weights are norms of the GS: the product of the weights of the drawn spins is the
+        weight P(σ) of the configuration times one factor for all configurations. Tilt, tilt update and field drop out.
+        The logs of weights P > 1e-6 are compared: their rounding error grows with 1/P (largest deviation 1.3e-13).
+    =#
+    @testset "The weights without F_k multiply to P(σ) ($(case_name(case)))" for case in random_cases
+        N, order = 4, [3, 1, 4, 2]
+        for tilt in (false, true), tilt_update_sites in (0, 1, 3)
+            state, _, _ = get_random_projected_state(N; case..., tilt, tilt_update_sites, partners_per_site=0)
+            QuantumNaturalfPEPS.set_sweep_start!(state, order, randn(N))
+            log_ratios = Float64[]
+            for c in get_all_configurations(N)
+                P = QuantumNaturalfPEPS.get_prob(state, c)
+                P > 1e-6 || continue
+                cache = QuantumNaturalfPEPS._direct_sampling_cache(state, order)
+                total = 0.0
+                for spin in c[order]
+                    total += QuantumNaturalfPEPS._candidate_log_weights!(cache)[spin+1]
+                    QuantumNaturalfPEPS.condition_projected_gaussian!(cache, spin)
+                end
+                push!(log_ratios, total - log(P))
+            end
+            @test length(log_ratios) > 3
+            deviation = maximum(log_ratios) - minimum(log_ratios)
+            @test deviation < 1e-10
+        end
+    end
+
+    #=
+        The message to a PEPS (step 5) is a chain of the columns of the lattice. With two columns and at most two rows left, its links
+        cover all sites that are not drawn, so the chain is no estimate: for the spins a and b of the two columns it is
+            P(drawn, a, b) exp(Σ_l h_l s_l)  times one factor for all a and b
+        with the field h in the GS (s = +1 for up, -1 for down, the sum runs over the sites that are not drawn). In the last row the
+        values of a column also count the up spins, if their number is fixed: a wrong number must have the weight 0.
+        Tolerance: a link is at least PROBABILITY_FLOOR = 1e-13, so impossible spins get this weight and not 0. The sum of the chain is
+        only a few percent, which makes it larger after the normalization (largest deviation 2.3e-12).
+    =#
+    @testset "The links of the message are exact ($(case_name(case)))" for case in random_cases
+        Lx, Ly = 3, 2
+        N, order = Lx * Ly, get_sampling_order(Lx, Ly)
+        for _ in 1:5
+            state, _, _ = get_random_projected_state(N; case...)
+            field = randn(N)
+            QuantumNaturalfPEPS.set_sweep_start!(state, order, field)
+            cache = QuantumNaturalfPEPS._direct_sampling_cache(state, order)
+            drawn = Int[]
+            for i in 1:Lx
+                if i > 1 # at most two rows are left
+                    columns = [[Ly * (row - 1) + j for row in i:min(i+1, Lx)] for j in 1:Ly]
+                    message = QuantumNaturalfPEPS.GutzwillerMessage(cache, columns)
+                    before, between, after = (QuantumNaturalfPEPS.column_links(message, j) for j in 0:Ly)
+                    k = 2^length(columns[1])
+                    chain = zeros(k, k) # summed over the counts of the last row
+                    for a in axes(between.links, 1), b in axes(between.links, 2)
+                        chain[(a-1)%k+1, (b-1)%k+1] += before.links[1, a] * between.links[a, b] / between.alone[a] * after.links[b, 1] / after.alone[b]
+                    end
+                    exact = map(Iterators.product(1:k, 1:k)) do (a, b)
+                        c = [drawn; zeros(Int, N - length(drawn))]
+                        c[columns[1]] .= digits(a - 1; base=2, pad=length(columns[1]))
+                        c[columns[2]] .= digits(b - 1; base=2, pad=length(columns[2]))
+                        QuantumNaturalfPEPS.get_prob(state, get_configuration_by_site(c, order)) * exp(sum((1 - 2c[l]) * field[l] for l in length(drawn)+1:N))
+                    end
+                    deviation = maximum(abs, chain ./ sum(chain) .- exact ./ sum(exact))
+                    @test deviation < 1e-11
+
+                    # the links for the PEPS are without the field of the first site of the next column
+                    without_field = [exp(-field[columns[2][1]] * (1 - 2((b - 1) % 2))) for b in axes(between.links, 2)]
+                    @test between.peps_links ≈ between.links .* transpose(without_field) rtol = 1e-12
+                end
+                for _ in 1:Ly
+                    p = QuantumNaturalfPEPS.projected_conditional_probabilities(cache)
+                    push!(drawn, rand() < p[1] / sum(p) ? 0 : 1)
+                    QuantumNaturalfPEPS.condition_projected_gaussian!(cache, drawn[end])
+                end
+            end
+        end
+    end
+
+    # Amplitudes and log-derivatives of random Hamiltonians against the Fock space, for every kind of parton state. The
+    # log-derivatives divide by amplitudes down to 3 % of the largest one, so their rounding error is larger (1.1e-13).
+    @testset "Amplitudes and log-derivatives against the Fock space ($(case_name(case)), N=$N)" for case in random_cases, N in (3, 4)
+        state, H_BdG_func, η = get_random_projected_state(N; case...)
+        configurations = get_all_configurations(N)
+        fock_state = get_parent_fock_state(H_BdG_func(η, 2N))
+        exact = [fock_state[get_fock_index(c)] for c in configurations]
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, c) for c in configurations]
+        k = argmax(abs.(exact))
+        phase = amplitudes[k] / exact[k]
+        deviation = max(abs(abs(phase) - 1), maximum(abs, amplitudes .- phase .* exact))
+        @test deviation < 1e-12
+        tested = findall(abs2.(exact) .> 1e-3 * abs2(exact[k]))
+        gradients = [get_log_gradient(state, configurations[c], N, 1) for c in tested]
+        exact_gradients = get_exact_log_gradients(H_BdG_func, η, configurations[tested])
+        deviation = maximum(maximum(abs, (gradients[i] .- gradients[1]) .- (exact_gradients[i, :] .- exact_gradients[1, :])) for i in eachindex(tested))
+        @test deviation < 1e-11
+        # get_Ok writes into the last entries and leaves those of the PEPS alone
+        Ok = fill(7.0 + 0im, 2 + length(η))
+        QuantumNaturalfPEPS.get_Ok(state, reshape(configurations[tested[1]], N, 1), Ok)
+        @test Ok[1:2] == [7, 7] && Ok[3:end] == gradients[1]
+    end
+
+    # After write! the state is the state that is built with the new parameters: bit for bit, also its proposal.
+    @testset "Write! gives the state of the new parameters ($(case_name(case)))" for case in random_cases
+        N, order = 4, [1, 3, 2, 4]
+        state, H_BdG_func, η = get_random_projected_state(N; case...)
+        log_proposals(s) = [get_log_proposal(s, order, c) for c in get_all_configurations(N)]
+        old = log_proposals(state) # builds the sweep start of the old parameters
+        new_η = η .+ 1e-3 .* [1, -2, 3] # so small that the ground state keeps its parity
+        QuantumNaturalfPEPS.write!(state, new_η)
+        fresh = QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η=new_η, parity_sector=N % 2))
+        amplitudes(s) = [QuantumNaturalfPEPS.get_amplitude(s, c) for c in get_all_configurations(N)]
+        @test amplitudes(state) == amplitudes(fresh)
+        @test log_proposals(state) == log_proposals(fresh)
+        @test log_proposals(state) != old
+    end
+
+    # The amplitudes from the cache of a sample, which the local energy uses, are those of the state.
+    @testset "Amplitudes from the cache of a sample ($(case_name(case)))" for case in random_cases
+        N = 5
+        state, _, _ = get_random_projected_state(N; case...)
+        configurations = get_all_configurations(N)
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, c) for c in configurations]
+        for k in sortperm(abs.(amplitudes); rev=true)[1:4]
+            cache = QuantumNaturalfPEPS.trial_amplitude_cache(state, reshape(configurations[k], N, 1))
+            deviation = maximum(abs(QuantumNaturalfPEPS.get_amplitude(cache, c) - a) for (c, a) in zip(configurations, amplitudes)) / maximum(abs, amplitudes)
+            @test deviation < 1e-12
+        end
+    end
+
+    #=
+        The Sz sector of a Gaussian state with target_Sz, on three sites. Reference: the many-body Hamiltonian of the
+        partons. With pairing the GS is its lowest state with n_up - n_down = 2Nup - N and the parity of N. Without
+        pairing it is the lowest state with Nup up and N - Nup down partons.
+    =#
+    @testset "Sz sector of target_Sz ($(pairing ? "pairing" : "hopping"), $(complex_entries ? "complex" : "real"), Nup=$Nup)" for pairing in (false, true), complex_entries in (false, true), Nup in (1, 2)
+        N = 3
+        η = [1.0, 0.4, -0.7]
+        H_BdG_func = get_random_parton_hamiltonian(N; conserve_Sz=true, pairing, complex_entries)
+        GS = QuantumNaturalfPEPS.GaussianState(H_BdG_func, 2N; η, n_flavours=2, parity_sector=N % 2, target_Sz=Nup - N / 2)
+        state = QuantumNaturalfPEPS.gutzwiller_project(GS)
+        @test state.Nup == Nup
+        H_BdG = Matrix(H_BdG_func(η, 2N))
+        dim = 2^(2N)
+        # the many-body Hamiltonian 1/2 Ψ† H_BdG Ψ, column by column
+        unit(a, n) = [i == a ? 1.0 : 0.0 for i in 1:n]
+        apply_Ψ(a, v; dagger) = (a <= 2N) == !dagger ? apply_parton_operator(zeros(2N), unit(mod1(a, 2N), 2N), v) : apply_parton_operator(unit(mod1(a, 2N), 2N), zeros(2N), v)
+        H = reduce(hcat, [sum(H_BdG[a, b] / 2 * apply_Ψ(a, apply_Ψ(b, complex(unit(s, dim)); dagger=false); dagger=true) for a in 1:4N, b in 1:4N) for s in 1:dim])
+        n_up(s) = sum((s >> (2l - 2)) & 1 for l in 1:N)
+        n_down(s) = sum((s >> (2l - 1)) & 1 for l in 1:N)
+        sector = [s + 1 for s in 0:dim-1 if (pairing ? n_up(s) - n_down(s) == 2Nup - N : (n_up(s), n_down(s)) == (Nup, N - Nup))]
+        ground_state = zeros(ComplexF64, dim)
+        ground_state[sector] = eigen(Hermitian(H[sector, sector])).vectors[:, 1]
+        configurations = get_all_configurations(N)
+        exact = [ground_state[get_fock_index(c)] for c in configurations]
+        amplitudes = [QuantumNaturalfPEPS.get_amplitude(state, c) for c in configurations]
+        k = argmax(abs.(exact))
+        phase = amplitudes[k] / exact[k]
+        deviation = max(abs(abs(phase) - 1), maximum(abs, amplitudes .- phase .* exact))
+        @test deviation < 1e-12
+    end
+
+    # The field of a PEPS: h = log(m / (1 - m)) / 2 with the probability m of spin up on the site, here summed over
+    # all configurations. Lx = 2 and D = 2: the double-layer environments have the dimension 4 < 8 and are exact.
+    @testset "The field of a PEPS reaches the sweep" begin
+        Lx, Ly = 2, 3
+        N = Lx * Ly
+        peps = PEPS(ITensors.siteinds("S=1/2", Lx, Ly); bond_dim=2, tensor_init=(T, incoming, outgoing) -> ITensor(randn(dim.(incoming)..., dim.(outgoing)...) .+ 0.3, incoming..., outgoing...))
+        order = get_sampling_order(Lx, Ly)
+        configurations = get_all_configurations(N)
+        weights = [abs2(exp(QuantumNaturalfPEPS.logψ_exact(peps, reshape(c, Lx, Ly)))) for c in configurations]
+        up_probability = [sum(w for (c, w) in zip(configurations, weights) if c[site] == 0) / sum(weights) for site in order]
+        exact = log.(up_probability ./ (1 .- up_probability)) ./ 2
+        @test maximum(abs, exact) > 0.05
+        state = get_projected_parton_state(Lx, Ly; pairing=true)
+        QuantumNaturalfPEPS.prepare_sampling!(state, peps)
+        start = QuantumNaturalfPEPS.get_sweep_start(state, order)
+        # the number of up spins is fixed: the lean of the tensors to spin up in place of the mean
+        lean = sum(log(norm(A * onehot(s => 1)) / norm(A * onehot(s => 2))) for (A, s) in zip(peps.tensors, QuantumNaturalfPEPS.siteinds(peps))) / N
+        deviation = maximum(abs, start.field .- (exact .- sum(exact) / N .+ lean))
+        @test deviation < 1e-12
+        QuantumNaturalfPEPS.prepare_sampling!(state, peps; field=false)
+        @test iszero(QuantumNaturalfPEPS.get_sweep_start(state, order).field)
+    end
+
+    # The joint draw with a PEPS: a spin is drawn with the product of its weight in the PEPS (the diagonal of ρ_r)
+    # and its weight in the trial state, and the reported number is the probability of the spin that was drawn.
+    @testset "The joint draw uses both weights ($(parent.name))" for parent in parents
+        Lx, Ly = 2, 3
+        order = get_sampling_order(Lx, Ly)
+        state = get_projected_parton_state(Lx, Ly; parent.pairing, Nup=nothing, staggered_field=0.5)
+        for _ in 1:20
+            cache, reference = QuantumNaturalfPEPS._direct_sampling_cache(state, order), QuantumNaturalfPEPS._direct_sampling_cache(state, order)
+            S = zeros(Int, Lx, Ly)
+            for i in 1:Lx, j in 1:Ly
+                p = rand(2)
+                weights = p ./ sum(p) .* QuantumNaturalfPEPS.projected_conditional_probabilities(reference)
+                S[i, j], pc = QuantumNaturalfPEPS.sample_ρr(Matrix(Diagonal(p)), S, i, j; trial_state=state, trial_sampling_cache=cache)
+                @test isapprox(pc, weights[S[i, j]+1] / sum(weights); atol=1e-12)
+                QuantumNaturalfPEPS.condition_projected_gaussian!(reference, S[i, j])
+            end
+        end
+    end
+
+    # The spins are drawn with the probability q that is reported: the mean of X = log q over the samples is
+    # Σ_σ q(σ) log q(σ), here from all configurations, within 3 standard errors, which are exact too.
+    @testset "The samples follow the reported probability ($(case_name(case)))" for case in random_cases
+        N, order, n_samples = 4, get_sampling_order(2, 2), 4000
+        state, _, _ = get_random_projected_state(N; case...)
+        log_q = [get_log_proposal(state, order, c) for c in get_all_configurations(N)]
+        log_q = log_q[log_q .> -Inf]
+        exact = sum(exp.(log_q) .* log_q)
+        variance = sum(exp.(log_q) .* (log_q .- exact) .^ 2)
+        deviation = abs(sum(draw_configuration(state, 2, 2)[2] for _ in 1:n_samples) / n_samples - exact)
+        @test deviation < 3 * sqrt(variance / n_samples)
+    end
+
+    # The tilt is there to give every site one parton on average, and no pair of partons is created or removed on a site
+    # on average. This is a property of the matrix from which the sweep starts, for both pictures (see GutzwillerSweepStart).
+    # Tolerance: the Newton iteration of the tilt stops below TILT_TOLERANCE = 1e-10.
+    @testset "The sweep starts from a state with one parton per site ($(parent.name), $(case.name))" for parent in parents, case in tilt_cases
+        Lx, Ly = 4, 4
+        N = Lx * Ly
+        order = get_sampling_order(Lx, Ly)
+        real_H, η = get_parton_hamiltonian(Lx, Ly; parent.pairing, case.staggered_field)
+        imaginary_H, _ = get_parton_hamiltonian(Lx, Ly; pairing=false, complex_hopping=true)
+        H_BdG_func(η, n) = case.complex_hopping ? Hermitian(cos(0.6) * real_H(η, n) + sin(0.6) * imaginary_H(η, n)) : real_H(η, n) # hopping times exp(0.6 i)
+        @test maximum(abs, get_partons_per_site(H_BdG_func(η, 2N)) .- 1) > 0.1 # the tilt has something to do
+        start = QuantumNaturalfPEPS.get_sweep_start(get_projected_state(H_BdG_func, η, N), order)
+        if case.staggered_field == 0 # correlation matrix of the up partons and of the holes of the down partons
+            C = start.matrix
+            @test eltype(C) == (case.complex_hopping ? ComplexF64 : Float64)
+            @test maximum(abs(C[2l-1, 2l-1] - C[2l, 2l]) for l in 1:N) < 1e-10 # n_up + n_down - 1
+            @test maximum(abs(C[2l-1, 2l]) for l in 1:N) < 1e-10               # pair amplitude of the site
+        else # G = 2Γ
+            @test maximum(abs, get_partons_per_site_from_covariance(start.matrix ./ 2) .- 1) < 1e-10
+        end
+    end
+
+    # `write!` with parameters that give no valid GS throws and leaves the state as it was: every field is still the same
+    # object. An optimizer that tries a step and takes it back relies on this.
+    @testset "write! with a closed gap throws and changes nothing ($(case_name(case)))" for case in random_cases
+        N, order = 4, [1, 3, 2, 4]
+        _, H_BdG_func, η = get_random_projected_state(N; case...)
+        H = Matrix(H_BdG_func(η, 2N))
+        closed = Matrix(close_gap(H, N; case.pairing))
+        # a second state with one parameter that leads from the first Hamiltonian to the one with the closed gap
+        path(x, _) = Hermitian((1 - x[1]) * H + x[1] * closed)
+        state = QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(path, 2N; η=[0.0], parity_sector=N % 2))
+        kind = case.conserve_Sz ? QuantumNaturalfPEPS.ParticleHoleParent : case.pairing ? QuantumNaturalfPEPS.PairedParent : QuantumNaturalfPEPS.SlaterParent
+        @test state.parent isa kind
+        QuantumNaturalfPEPS.get_sweep_start(state, order)
+        read_field(name) = Base.isfieldatomic(typeof(state), name) ? getfield(state, name, :sequentially_consistent) : getfield(state, name)
+        before = map(read_field, fieldnames(typeof(state)))
+        @test_throws ArgumentError QuantumNaturalfPEPS.write!(state, [1.0])
+        @test all(map(===, before, map(read_field, fieldnames(typeof(state)))))
+        @test state.η == [0.0]
+    end
+
+    # Complex hoppings enter the Hamiltonian with their complex conjugates. A real PEPS cannot take up the phases of the
+    # amplitudes, and a step in real time is not i times the step in imaginary time. Both must be refused.
+    @testset "complex hoppings: a real PEPS and real time are refused" begin
+        Lx, Ly = 2, 2
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=false)
+        state = get_projected_state(H_BdG_func, η .* cis(0.3), N; Nup=N ÷ 2)
+        hilbert = ITensors.siteinds("S=1/2", Lx, Ly)
+        ham = ITensors.OpSum()
+        ham .+= (1.0, "Sz", (1, 1), "Sz", (2, 1))
+        ham_op = QuantumNaturalfPEPS.TensorOperatorSum(ham, hilbert)
+        real_peps = PEPS(hilbert; bond_dim=1, tensor_init=constant_tensor)
+        complex_peps = PEPS(ComplexF64, hilbert; bond_dim=1, tensor_init=constant_tensor)
+        @test_throws ArgumentError QuantumNaturalfPEPS.generate_Oks_and_Eks(real_peps, ham_op; trial_state=state)
+        Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(complex_peps, ham_op; trial_state=state)
+        Θ = vcat(vec(complex_peps), QuantumNaturalfPEPS.Parameters(state))
+        evolve(mode) = QuantumNaturalGradient.evolve(Oks_and_Eks, copy(Θ), mode; integrator=QuantumNaturalGradient.Euler(lr=0.01), sample_nr=20, maxiter=1)
+        @test_throws ArgumentError evolve("REAL")
+        @test evolve("IMAG")[2] != Θ # the same call in imaginary time makes a step
+    end
+
+    #=
+        Steps close to a level crossing. If a filled and an empty level cross, the state jumps to an orthogonal one. A
+        change dH of the Hamiltonian moves a level by at most its largest absolute eigenvalue |dH|, so a step is
+        allowed exactly for 2 |dH| <= gap. The gap is computed from the Hamiltonian, not taken from the state.
+        The steps have 0.3 to 3 times the length of the bound. Every second one goes in the direction that closes the
+        gap: there the levels cross exactly at the bound. The others are random.
+        The overlap of the old and the new filled orbitals is their smallest singular value: 0 if a level was exchanged.
+        For 2 |dH| <= gap the angle θ between the two spaces obeys sin(2θ) <= 2 |dH| / gap <= 1 (Davis and Kahan), so
+        the overlap is at least cos(π/4).
+    =#
+    @testset "No step over a level crossing ($(case_name(case)), Nup=$Nup)" for case in random_cases, Nup in (case.conserve_Sz ? (nothing, 1) : (nothing,))
+        (; pairing) = case
+        N, order = 4, [1, 3, 2, 4]
+        η = [1.0, 0.4, -0.7]
+        sector = isnothing(Nup) ? (;) : (n_flavours=2, target_Sz=Nup - N / 2)
+        nr_jumps = 0 # among the refused steps
+        for step in 1:20
+            _, H_BdG_func, _ = get_random_projected_state(N; case...)
+            H = Matrix(H_BdG_func(η, 2N))
+            gap, closing = get_closing_change(H, N, Nup; pairing)
+            small_gap = gap * 10.0^(-3rand())
+            η_start, δη = [(gap - small_gap) / 2, 0.0], [0.0, (0.3 + 2.7rand()) * small_gap / 2]
+            _, direction = get_closing_change(H + η_start[1] * closing, N, Nup; pairing)
+            if iseven(step)
+                direction = Matrix(get_random_parton_hamiltonian(N; case...)(randn(3), 2N))
+                direction ./= opnorm(direction)
+            end
+            # The first parameter leads to a small gap with the same filled levels, the second one makes the step. The state
+            # is built with the wide gap.
+            step_Hamiltonian(x, _) = Hermitian(H + x[1] * closing + x[2] * direction)
+            state = QuantumNaturalfPEPS.gutzwiller_project(QuantumNaturalfPEPS.GaussianState(step_Hamiltonian, 2N; η=[0.0, 0.0], parity_sector=N % 2, sector...))
+            # This step stays inside the bound, but it leaves only 1e-9 of the gap. That is below the smallest gap that write!
+            # accepts (gap_tolerance = 1e-8 of the width of the spectrum), so it must be refused as well.
+            closing_step = [(1 - 1e-9) * gap / 2, 0.0]
+            @test !QuantumNaturalfPEPS.step_is_allowed(state, closing_step)
+            @test_throws ArgumentError QuantumNaturalfPEPS.write!(state, closing_step)
+            QuantumNaturalfPEPS.write!(state, η_start)
+            old_parent, old_orbitals = state.parent, copy(get_filled_orbitals(state.parent))
+            old_start = QuantumNaturalfPEPS.get_sweep_start(state, order)
+
+            allowed = QuantumNaturalfPEPS.step_is_allowed(state, δη)
+            @test allowed == (2δη[2] <= small_gap)
+            # the question changes nothing
+            @test state.η == η_start && state.parent === old_parent && get_filled_orbitals(old_parent) == old_orbitals
+            @test (@atomic state.sweep_start) === old_start
+
+            overlap = try
+                QuantumNaturalfPEPS.write!(state, η_start + δη)
+                orbitals = get_filled_orbitals(state.parent)
+                size(orbitals) == size(old_orbitals) ? minimum(svdvals(old_orbitals' * orbitals)) : 0.0
+            catch err # after a jump the new state can have the wrong parity or the wrong number of up spins
+                err isa ArgumentError || rethrow()
+                0.0
+            end
+            allowed && @test overlap >= cos(π / 4) - 1e-10
+            nr_jumps += !allowed && overlap < cos(π / 4)
+        end
+        @test nr_jumps > 0 # otherwise this test would prove nothing
+    end
+
+    # The parameters of the trial state are the last ones of Θ. The PEPS is complex and the hoppings are real, so their
+    # step gets an imaginary part. The integrator must stop with an error before it changes Θ.
+    @testset "The driver asks for the step of the hoppings, an imaginary part is an error" begin
+        Lx, Ly = 2, 2
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=false)
+        state = get_projected_state(H_BdG_func, η, N; Nup=N ÷ 2)
+        hilbert = ITensors.siteinds("S=1/2", Lx, Ly)
+        peps = PEPS(ComplexF64, hilbert; bond_dim=2)
+        Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, QuantumNaturalfPEPS.hamiltonian_J1J2_H(Lx, Ly; J1=1.0, J2=0.0, H=0.0); trial_state=state)
+        Θ = vcat(vec(peps), η)
+        step_is_allowed = Oks_and_Eks(Θ, 4)[:step_is_allowed]
+        no_step, long_step = zeros(length(η)), -2η # the long step exchanges the filled and the empty levels
+        @test step_is_allowed([fill(100.0, length(peps)); no_step])
+        @test !step_is_allowed([zeros(length(peps)); long_step])
+
+        new_Θ = copy(Θ)
+        @test_throws "real parameters received an imaginary part" QuantumNaturalGradient.AdaptiveEuler()(new_Θ, Oks_and_Eks; sample_nr=20)
+        @test new_Θ == Θ
+        @test state.η == η
+    end
+
+    # Integers are as good as Float64, for the parameters and for the entries of the Hamiltonian.
+    @testset "integer parameters and an integer hopping matrix give the same state (staggered field $staggered_field)" for staggered_field in (0.0, 1.0)
+        Lx, Ly = 2, 3
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; pairing=false, staggered_field)
+        configurations = get_all_configurations(N)
+        get_amplitudes(H_BdG_func, η) = (state = get_projected_state(H_BdG_func, η, N); [QuantumNaturalfPEPS.get_amplitude(state, configuration) for configuration in configurations])
+        integer_η = round.(Int, η .* (abs.(η) .== 1)) # the hoppings are ±1; the pair amplitudes ±0.5 are masked, zero does the same
+        amplitudes = get_amplitudes(H_BdG_func, float.(integer_η))
+        same_state(other) = (phase = dot(amplitudes, other) / dot(amplitudes, amplitudes); isapprox(abs(phase), 1; atol=1e-12) && maximum(abs, other .- phase .* amplitudes) < 1e-12)
+        @test same_state(get_amplitudes(H_BdG_func, integer_η))
+        @test eltype(H_BdG_func(integer_η, 2N)) <: Union{Int,Complex{Int}} # the matrix holds integers, too
+    end
+
+    # Complex parameters stay complex, also if `write!` gets real numbers.
+    @testset "write! with real numbers keeps complex parameters ($(parent.name))" for parent in parents
+        Lx, Ly = 2, 2
+        N = Lx * Ly
+        H_BdG_func, η = get_parton_hamiltonian(Lx, Ly; parent.pairing)
+        state = get_projected_state(H_BdG_func, η .* cis(0.3), N; Nup=N ÷ 2)
+        new_η = 1.1 .* η
+        QuantumNaturalfPEPS.write!(state, new_η)
+        @test eltype(QuantumNaturalfPEPS.Parameters(state)) == ComplexF64
+        @test QuantumNaturalfPEPS.Parameters(state) == new_η
+        @test QuantumNaturalfPEPS.nr_log_derivatives(state) == 2 * length(η)
     end
 end;
