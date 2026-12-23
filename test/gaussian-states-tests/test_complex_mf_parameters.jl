@@ -223,11 +223,12 @@ function run_p_ip_test(Lx, Ly, t, Δ, μ; nruns=10, nsamples_measure=25, gradtol
         # the quadratic Hamiltonian built from the mean-field parameters is the one of H
         @test maximum(abs, GS.H_BdG_func(GS.η, N) - H_BdG_exact) <= 1e-10
 
-        # strong pairing limit: perturbation theory in Δ/|μ| and t/|μ|
+        # Strong pairing limit: perturbation theory in Δ/|μ| and t/|μ|. The corrections have the relative size (t/μ)²: the
+        # exact values deviate by 1.8 (t/μ)² at most, and the factor 4 leaves twice that.
         if strong_pairing_limit
-            @test isapprox(E, -N_bonds * Δ^2 / (2abs(μ)); rtol=1e-2)
-            @test all(isapprox(F[k, l], Δ / (2abs(μ)); rtol=1e-2) for (k, l) in x_bonds)
-            @test all(isapprox(F[k, l], im * Δ / (2abs(μ)); rtol=1e-2) for (k, l) in y_bonds)
+            @test isapprox(E, -N_bonds * Δ^2 / (2abs(μ)); rtol=4(t / μ)^2)
+            @test all(isapprox(F[k, l], Δ / (2abs(μ)); rtol=4(t / μ)^2) for (k, l) in x_bonds)
+            @test all(isapprox(F[k, l], im * Δ / (2abs(μ)); rtol=4(t / μ)^2) for (k, l) in y_bonds)
         end
 
         # Both parity sectors. The lower sector has the energy E, the other one has one quasi-particle more.
